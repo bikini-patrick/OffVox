@@ -203,10 +203,14 @@ class WebStudioTests(unittest.TestCase):
         source=self.root/"clip.mp4"
         source.write_bytes(b"fixture")
         asset=self.api._asset(source,"video")
+        second=self.root/"second.mp4"
+        second.write_bytes(b"fixture")
+        other=self.api._asset(second,"video")
         path=self.root/"studio.offvox.json"
         data={"active":asset["id"],"media":{asset["id"]:[{"start":0,"end":1,"text":"片段"}]},
               "ai":{"provider":"Qwen API","api_key":"never-persist-this"},"tts":{"provider":app.TTS_PROVIDER_LOCAL,"local_model":"omnivoice","local_voice":"guide",
               "local_url":"http://localhost:3900/v1","api_key":"never-persist-this"},"studio":{"pronunciations":{"UI":"优艾"}},"audio":{},"subtitles":{}}
+        data["media"][other["id"]]=[{"start":0.25,"end":1.5,"text":"第二段字幕","spoken":"第二段旁白"}]
         with patch.object(self.api,"_dialog",return_value=[path]),patch.object(app,"media_duration",return_value=2),patch.object(app,"media_has_audio",return_value=False):
             self.api.save_project(data)
             self.assertNotIn("never-persist-this",path.read_text(encoding="utf8"))
@@ -215,7 +219,10 @@ class WebStudioTests(unittest.TestCase):
                 self.api.open_project("open")
             self.assertTrue(self.window.finished.wait(5))
             result=self.window.events[-1]["result"]
-            self.assertEqual(result["media"][0]["cues"],data["media"][asset["id"]])
+            self.assertEqual(len(result["media"]),2)
+            restored={m["active"]:m["cues"] for m in result["media"]}
+            self.assertEqual(restored[True],data["media"][asset["id"]])
+            self.assertEqual(restored[False],data["media"][other["id"]])
             self.assertNotIn("local_voice",result["project"]["tts"])
             self.assertNotIn("local_url",result["project"]["tts"])
             self.assertEqual(result["project"]["studio"]["pronunciations"],{"UI":"优艾"})

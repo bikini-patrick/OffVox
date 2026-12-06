@@ -48,6 +48,10 @@ function markSaved(caption){
 }
 function changed(){
     scheduleCuePlan();
+    if(activeMedia){
+        activeMedia.editVersion=(activeMedia.editVersion||0)+1;
+        activeMedia.track=null;
+    }
     revision++;markDirty();track=null;narration.pause();narration.removeAttribute("src");
     drawPeaks();syncSound();
 }
@@ -124,17 +128,21 @@ function settings(){
         subtitles:{burn:burn.checked,size:+fontSize.value,annotation_size:+noteSize.value,position},
         studio:{pronunciations:{...pronunciations},resolution:resolution.value,container:container.value,natural,duck,backdrop:backdrop.checked,snap:snapEnabled,zoom:zoomLevel}};
 }
-function restoreOptions(doc){
-    const {ai={},tts={},audio={},studio={},subtitles:style={}}=doc;
-    visionSelect.value=Object.hasOwn(config.vision,ai.provider)?ai.provider:defaultSettings.ai.provider;
-    providerChanged();modelField.value=ai.model||modelField.value;endpoint.value=ai.base_url||endpoint.value;invalidateService();
-    pronunciations={...(studio.pronunciations||{})};
+function restoreVoice(tts){
     const provider=tts.provider==="本地 TTS（OpenAI 兼容）"?config.localTts:tts.provider;
     ttsSelect.value=config.tts.includes(provider)?provider:config.edgeTts;voiceOptions();
     if(tts.voice && provider!==config.localTts){if(!Array.from($("voiceSelect").options).some(o=>o.value===tts.voice))$("voiceSelect").add(new Option(tts.voice,tts.voice));$("voiceSelect").value=tts.voice}
     for(const [id,value,suffix] of [["rate",tts.rate??10,"%"],["vol",tts.volume??0,"%"],["pitch",tts.pitch??0,"Hz"]]){
         $(id+"Slider").value=parseInt(value,10);updateSliderLabel(id,$(id+"Slider").value,suffix);
     }
+    $("timelineVoiceLabel").textContent=$("voiceSelect").selectedOptions[0]?.text||"";
+}
+function restoreOptions(doc){
+    const {ai={},tts={},audio={},studio={},subtitles:style={}}=doc;
+    visionSelect.value=Object.hasOwn(config.vision,ai.provider)?ai.provider:defaultSettings.ai.provider;
+    providerChanged();modelField.value=ai.model||modelField.value;endpoint.value=ai.base_url||endpoint.value;invalidateService();
+    pronunciations={...(studio.pronunciations||{})};
+    restoreVoice(tts);
     generate.checked=audio.generate_voiceover??true;muteSource.checked=audio.mute_original??false;musicVolume=audio.background_volume??.2;
     duck=!!studio.duck;backdrop.checked=studio.backdrop??true;burn.checked=style.burn??true;
     fontSize.value=style.size??42;noteSize.value=style.annotation_size??30;position=style.position||[.5,.92];
@@ -183,10 +191,25 @@ async function removeMedia(item){
     showToast("已从项目中移除「"+item.name+"」");
 }
 function activate(item){
-    if(activeMedia!==item)clearChatSession();
+    if(item && item===activeMedia)return;
+    clearChatSession();
     for(const kind of ["captions","polish","translate","track","preview","strip","separate","proxy","music_proxy","export"])clearFeedback(kind);
-    if(activeMedia)activeMedia.cues=subtitles;
-    player.pause();audition.pause();multiSelection.clear();changed();activeMedia=item;$("videoSubtitleOverlay").classList.toggle("draggable-subtitle",!!item);undoStack=[];redoStack=[];updateUndoRedoUI();
+    if(activeMedia){
+        Object.assign(activeMedia,{cues:subtitles,track,undoStack,redoStack,tts:settings().tts,natural});
+    }
+    player.pause();audition.pause();narration.pause();multiSelection.clear();
+    revision++;markDirty();activeMedia=item;
+    $("videoSubtitleOverlay").classList.toggle("draggable-subtitle",!!item);
+    undoStack=item?.undoStack||[];redoStack=item?.redoStack||[];updateUndoRedoUI();
+    if(item?.tts){
+        restoreVoice(item.tts);
+        natural=item.natural;
+        setAlignMode(document.querySelectorAll(".align-btn")[natural?1:0]);
+    }
+    track=item?.track||null;
+    if(track)narration.src=track.url;
+    else{narration.removeAttribute("src");narration.load()}
+    drawPeaks();
     subtitles=item?.cues||[];TOTAL_DURATION=item?.duration||0;currentTime=0;noteEl.textContent="";activeSubId=subtitles[0]?.id||0;
     bgm=item?.bgm||null;separation.checked=!!item?.separated;setMusic();
     if(item){player.src=item.proxy||item.url}else{player.removeAttribute("src");player.load()}
@@ -313,6 +336,10 @@ function taskStatus(){
 function job(kind,start,done,guard=true,finish=()=>{},retry=null){
     const token=crypto.randomUUID();
     const ctx={kind,token,epoch,revision,media:activeMedia?.id,done,guard,finish,retry,statusText:taskLabels[kind]||({import:"导入视频",open:"打开项目"})[kind]||kind};
+    if(activeMedia && ["captions","polish","translate","track","retake"].includes(kind)){
+        ctx.owner=activeMedia;
+        ctx.editVersion=activeMedia.editVersion||0;
+    }
     pending.set(token,ctx);clearFeedback(kind);taskStatus();
     return Promise.resolve().then(()=>start(token)).then(result=>{
         if(!result){pending.delete(token);finish();taskStatus()}
@@ -345,7 +372,27 @@ window.studioEvent=e=>{
         return;
     }
     pending.delete(e.job);ctx.finish();taskStatus();
-    if(ctx.epoch!==epoch || (ctx.kind==="proxy"&&ctx.media!==activeMedia?.id) || (ctx.guard&&(ctx.media!==activeMedia?.id||ctx.revision!==revision))){return}
+    if(ctx.epoch!==epoch)return;
+    if(ctx.owner){
+        const item=ctx.owner;
+        if(entries.get(item.id)!==item || (item.editVersion||0)!==ctx.editVersion)return;
+        if(item!==activeMedia){
+            if(e.status==="done"){
+                if(ctx.kind==="track")item.track=e.result;
+                else if(ctx.kind==="retake")item.track=null;
+                else{
+                    item.undoStack=[...(item.undoStack||[]),JSON.stringify(item.cues)].slice(-25);
+                    item.redoStack=[];
+                    item.cues=normalize(e.result);
+                    item.editVersion=ctx.editVersion+1;
+                    item.track=null;
+                    markDirty();
+                }
+                showToast(item.name+" · "+taskLabels[ctx.kind]+"已完成","success",ctx.kind);
+            }else showToast(item.name+" · "+(e.message||"任务已停止"),e.status==="cancelled"?"info":"warn",ctx.kind);
+            return;
+        }
+    }else if((ctx.kind==="proxy"&&ctx.media!==activeMedia?.id) || (ctx.guard&&(ctx.media!==activeMedia?.id||ctx.revision!==revision)))return;
     if(ctx.kind==="test"&&ctx.serviceRevision!==serviceRevision)return;
     if(e.status!=="done"){
         if(ctx.kind==="proxy"&&activeMedia)activeMedia.converting=false;
@@ -372,7 +419,9 @@ async function runAction(kind,extra={}){
     if(!activeMedia&&!["test","voices","clone","preview"].includes(kind))return showToast("请先导入视频","warn",kind);
     if(Array.from(pending.values()).some(x=>x.kind===kind))return showToast("该任务正在执行");
     if((["track","translate","polish"].includes(kind)||(kind==="export"&&generate.checked&&!bgm&&!activeMedia?.separated&&!activeMedia?.erasure))&&!subtitles.length)return showToast("请先添加脚本","warn",kind);
+    const requestedMedia=activeMedia;
     try{await keyWrites}catch(error){showToast(error.message||String(error),"warn",kind,()=>runAction(kind,extra));return}
+    if(requestedMedia!==activeMedia)return;
     const data={...settings(),output_directory:outputDir,mediaId:activeMedia?.id,rows:serialize(),erasure:activeMedia?.erasure||null,bgm:bgm?.id,separated:!!activeMedia?.separated,...extra};
     if(["captions","test","voices","proxy","music_proxy","separate","strip","clone"].includes(kind))data.rows=[];
     const btn={track:$("batchSynthBtn"),preview:$("previewVoiceBtn"),captions:$("aiMenuBtn"),export:$("startExportBtn")}[kind];
@@ -401,7 +450,7 @@ async function runAction(kind,extra={}){
             if(kind==="retake"){player.pause();changed();seekTime(extra.cueStart||0)}
             audition.src=result.url;audition.play();scheduleCuePlan(true);
         }
-        if(kind==="track"){track=result;narration.src=result.url;drawPeaks();syncSound();scheduleCuePlan(true);
+        if(kind==="track"){activeMedia.track=track=result;narration.src=result.url;drawPeaks();syncSound();scheduleCuePlan(true);
             if(extra.reviewStart!==undefined){
                 if(!isAiAudioMode)toggleAudioCompare();
                 seekTime(Math.max(0,extra.reviewStart-1));player.play().catch(()=>{});
@@ -482,6 +531,13 @@ function synthesizeChanged(){
     const first=subtitles.find(s=>readyCues.get(s.id)===false);
     if(first)runAction("track",{reviewStart:first.start});
 }
+function invalidateOtherTracks(){
+    for(const item of entries.values()){
+        if(item===activeMedia)continue;
+        item.track=null;
+        item.editVersion=(item.editVersion||0)+1;
+    }
+}
 function editDictionary(){
     const {d,body,button}=panel("项目发音词典","book-open");
     const label=document.createElement("label");
@@ -500,7 +556,8 @@ function editDictionary(){
             }
             entries[word]=reading;
         }
-        pronunciations=entries;changed();d.close();
+        pronunciations=entries;
+        invalidateOtherTracks();changed();d.close();
     });
     input.oninput=()=>input.setCustomValidity("");
     button("取消",()=>d.close());
@@ -960,7 +1017,7 @@ const noteEl=document.createElement("span");noteEl.id="liveNote";captionPlane.ap
 noteSize.addEventListener("input",subtitlePlacement);
 function bindControlSettings(){
     for(const [select,field,callback] of [[visionSelect,visionKey,providerChanged],[ttsSelect,ttsKey,voiceOptions]]){
-        select.onchange=()=>{callback();if(select===visionSelect)rememberVision();changed()};
+        select.onchange=()=>{callback();if(select===visionSelect)rememberVision();else changed()};
         field.onchange=()=>{if(field.value.trim())writeKey(select,field,field.value.trim())};
         field.onkeydown=e=>{if(e.key==="Enter")field.blur()};
         $(field===visionKey?"clearVisionKey":"clearTtsKey").onclick=()=>{field.value="";writeKey(select,field,"")};

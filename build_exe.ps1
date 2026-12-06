@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $projectRoot
-$artifactVersion = 'v1.2.9'
+$artifactVersion = 'v1.2.10'
 
 python tools/prepare_tts_model.py
 if ($LASTEXITCODE -ne 0) { throw "Offline voice model preparation failed" }

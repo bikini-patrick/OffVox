@@ -1276,7 +1276,11 @@
                     </div>
                 `;
                 row.ondblclick = () => editCue(sub.id);
-                row.querySelector("input").onfocus = () => {player.pause();saveHistory()};
+                const textInput=row.querySelector("input");
+                textInput.onfocus=()=>{player.pause();textInput.onbeforeinput=()=>{
+                    textInput.onbeforeinput=null;
+                    saveHistory();
+                }};
                 listEl.appendChild(row);
 
                 // 2. 渲染时间轴字幕条块

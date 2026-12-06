@@ -276,19 +276,47 @@ function showToast(message,type="info",kind="general",retry=null){
 function clearFeedback(kind){
     document.querySelectorAll("[data-feedback]").forEach(n=>{if(n.dataset.feedback===kind)n.remove()});
 }
+function captionTask(){
+    return Array.from(pending.values()).find(job=>job.kind==="captions");
+}
+$("pauseCaption").onclick=async()=>{
+    const ctx=captionTask();
+    if(!ctx||ctx.stopping)return;
+    const paused=!ctx.paused;
+    $("pauseCaption").disabled=true;
+    try{
+        if(await api().pause_captions(ctx.token,paused))ctx.paused=paused;
+    }finally{taskStatus()}
+};
+$("cancelCaption").onclick=async()=>{
+    const ctx=captionTask();
+    if(!ctx||ctx.stopping)return;
+    ctx.stopping=true;taskStatus();
+    try{await api().cancel_job(ctx.token)}
+    catch(error){ctx.stopping=false;taskStatus();showToast(error.message,"warn","captions")}
+};
 function taskStatus(){
     if(exitDialog.open)queueMicrotask(refreshExitDialog);
     const jobs=Array.from(pending.values()).filter(ctx=>ctx.epoch===epoch&&(!ctx.guard||ctx.media===activeMedia?.id));
-    const ctx=jobs.at(-1),node=$("scriptStatus");
+    const caption=captionTask();
+    $("captionControls").hidden=!caption;
+    if(caption){
+        $("pauseCaption").textContent=caption.paused?"继续":"暂停";
+        $("pauseCaption").disabled=$("cancelCaption").disabled=!caption.started||!!caption.stopping;
+        if(!jobs.includes(caption))jobs.push(caption);
+    }
+    const ctx=caption||jobs.at(-1),node=$("scriptStatus");
     const message=ctx?"◌ "+ctx.statusText+(ctx.percent==null?"":" · "+Math.round(ctx.percent)+"%"):"";
-    node.textContent=message;node.title=jobs.map(job=>job.statusText).join("\n");
+    node.textContent=caption?.stopping?"正在取消解析…":caption?.paused?"已暂停 · "+message:message;
+    node.title=jobs.map(job=>job.statusText).join("\n");
 }
 function job(kind,start,done,guard=true,finish=()=>{},retry=null){
     const token=crypto.randomUUID();
-    const ctx={kind,epoch,revision,media:activeMedia?.id,done,guard,finish,retry,statusText:taskLabels[kind]||({import:"导入视频",open:"打开项目"})[kind]||kind};
+    const ctx={kind,token,epoch,revision,media:activeMedia?.id,done,guard,finish,retry,statusText:taskLabels[kind]||({import:"导入视频",open:"打开项目"})[kind]||kind};
     pending.set(token,ctx);clearFeedback(kind);taskStatus();
     return Promise.resolve().then(()=>start(token)).then(result=>{
         if(!result){pending.delete(token);finish();taskStatus()}
+        else if(kind==="captions"){ctx.started=true;taskStatus()}
         return result;
     }).catch(error=>{pending.delete(token);finish();taskStatus();showToast(error.message||String(error),"warn",kind,retry)});
 }
@@ -321,6 +349,9 @@ window.studioEvent=e=>{
     if(ctx.kind==="test"&&ctx.serviceRevision!==serviceRevision)return;
     if(e.status!=="done"){
         if(ctx.kind==="proxy"&&activeMedia)activeMedia.converting=false;
+        if(ctx.kind==="captions"&&e.status==="cancelled"){
+            showToast("解析已取消。再次生成时自动续接已保存的片段。","info","captions");return;
+        }
         showToast(e.message||"任务失败",e.status==="cancelled"?"info":"warn",ctx.kind,e.status==="cancelled"?null:ctx.retry);
         return;
     }
@@ -952,13 +983,52 @@ async function initializeWorkspace(){
     document.addEventListener("change",e=>{if(activeMedia&&e.target.matches("input:not([type=password]),select"))markDirty()});
     wireScrubbing();document.body.dataset.ready="true";
 }
+function playLaunchIntro(){
+    const intro=$("launchIntro"),brand=$("launchBrand"),veil=$("launchVeil"),word=$("launchWord");
+    if(matchMedia("(prefers-reduced-motion: reduce)").matches){
+        intro.hidden=true;return Promise.resolve();
+    }
+    const bars=[...$("launchIcon").children];
+    const clamp=v=>Math.max(0,Math.min(1,v));
+    const ease=v=>{v=clamp(v);return v*v*(3-2*v)};
+    return new Promise(resolve=>{
+        let start;
+        function paint(now){
+            start??=now;
+            const t=now-start,move=ease((t-620)/490),enter=ease(t/180);
+            const target=$("brandIcon").getBoundingClientRect();
+            const x=(innerWidth-brand.offsetWidth)/2,y=(innerHeight-64)/2;
+            brand.style.transform=`translate(${x+(target.left-x)*move}px,${y+(target.top-y)*move}px) scale(${(.96+.04*enter)*(1-.5*move)})`;
+            brand.style.opacity=(.15+.85*enter)*(1-ease((t-965)/170));
+            word.style.opacity=ease((t-65)/210);
+            veil.style.opacity=1-ease((t-680)/460);
+            bars.forEach((bar,i)=>{bar.style.transform=`scaleY(${.65+.35*enter+.36*Math.sin(Math.PI*clamp((t-45*i)/340))})`});
+            if(t<1150)requestAnimationFrame(paint);
+            else {intro.hidden=true;resolve()}
+        }
+        requestAnimationFrame(paint);
+    });
+}
 window.addEventListener("pywebviewready",async()=>{
+    const header=document.querySelector("header");
+    const projectControls=[header.nextElementSibling,header.firstElementChild,
+        ...header.querySelectorAll("button")].filter(
+            el=>el.id!=="retryStartup"&&!el.closest('[aria-label="窗口控制"]'));
+    projectControls.forEach(el=>el.inert=true);
+    document.body.setAttribute("aria-busy","true");
+    $("startupStatus").hidden=false;
+    $("launchIntro").hidden=matchMedia("(prefers-reduced-motion: reduce)").matches;
+    await api().show_workspace();
+    const introDone=playLaunchIntro();
     try {
-        await initializeWorkspace();
-        await document.fonts.ready;
-        document.body.getBoundingClientRect();
-    } finally {
-        await api().show_workspace();
+        await Promise.all([initializeWorkspace(),introDone]);
+        $("startupStatus").hidden=true;
+        document.body.removeAttribute("aria-busy");
+        projectControls.forEach(el=>el.inert=false);
+    } catch(error) {
+        $("startupStatus").textContent="工作区加载失败";
+        $("startupStatus").title=error.message||String(error);
+        $("retryStartup").hidden=false;
     }
 }, {once:true});
 

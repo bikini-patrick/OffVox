@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import webview
 import local_clone
+from caption_pipeline import CaptionControl
 import app as core
 from media_server import StudioServer
 
@@ -62,6 +63,7 @@ class Api:
     def __init__(self, server, temp):
         self._server, self._temp = server, Path(temp)
         self._media, self._jobs = {}, {}
+        self._caption_controls = {}
         self._window = self._directory = None
         self._filename=""
         self._lock = threading.RLock()
@@ -169,6 +171,8 @@ class Api:
             if self._closing:
                 return None
             self._jobs[token]=cancel
+            if kind=="captions":
+                self._caption_controls[token]=CaptionControl(cancel)
         def notify(status,**data):
             self._event(dict(job=token,kind=kind,status=status,**data))
         def progress(message="",percent=None):
@@ -189,6 +193,7 @@ class Api:
             finally:
                 with self._lock:
                     self._jobs.pop(token,None)
+                    self._caption_controls.pop(token,None)
         threading.Thread(target=worker,daemon=True).start()
         return token
 
@@ -196,8 +201,20 @@ class Api:
         self._dirty=bool(dirty)
 
     def cancel_job(self,token):
-        if token in self._jobs:
-            self._jobs[token].set()
+        with self._lock:
+            if token in self._jobs:
+                self._jobs[token].set()
+
+    def pause_captions(self,token,paused):
+        with self._lock:
+            control = self._caption_controls.get(token)
+            if not control:
+                return False
+            if paused:
+                control.paused.set()
+            else:
+                control.paused.clear()
+            return True
 
     def bootstrap(self):
         saved = []
@@ -548,7 +565,10 @@ class Api:
                 if kind=="test":
                     return core.test_vision_connection(cfg)
                 if kind=="captions":
-                    return [asdict(c) for c in core.generate_visual_caption_cues(video,cfg,progress,rate=data.get("tts",{}).get("rate","+0%"))]
+                    cues = core.generate_visual_caption_cues(
+                        video, cfg, progress, rate=data.get("tts",{}).get("rate","+0%"),
+                        report=progress, control=self._caption_controls[token])
+                    return [asdict(c) for c in cues]
                 result=[]
                 for start in range(0,len(rows),24):
                     progress("正在处理脚本",100*start/len(rows))

@@ -4,7 +4,7 @@
 
 ## Windows 分享版
 
-从 [GitHub Releases](https://github.com/bikini-patrick/OffVox/releases/latest) 下载 Windows x64 压缩包，全部解压后双击 `OffVox.exe`。运行需要 Microsoft Edge WebView2 Runtime，云端功能需在本机配置相应服务。
+从 [GitHub Releases](https://github.com/bikini-patrick/OffVox/releases/latest) 下载 Windows x64 压缩包，全部解压后双击 `OffVox.exe`，请将同目录的 `_internal` 运行文件夹与程序放在一起。运行需要 Microsoft Edge WebView2 Runtime，云端功能需在本机配置相应服务。
 
 ## 从源码启动
 
@@ -23,6 +23,12 @@ py -3.12 -m venv .venv
 2. 在「字幕与配音脚本」中校对画面描述和时间。双击片段可修改读音、译文或注释，也可在读法中插入 `[停顿]`。
 3. 在「配音音色」中选好声音，点击「一键合成配音」。生成后用播放控件试听全片，使用 A/B 切换原声和混音。
 4. 点击「导出视频」，按需选择字幕烧录、是否保留原声、分辨率和格式。支持 MP4/H.264 和 MOV/ProRes。下次需要继续编辑时，可保存为 `.offvox.json` 项目（支持打开旧版 `.shenghua.json`）。
+
+### 长视频解析
+
+「AI 生成内容字幕」会把视频均分为最长 60 秒的片段。支持视频输入的千问模型接收无声视频，其他视觉服务根据画面变化约每 2–5 秒取一帧。每段会参考前文，最后分批统一润色，校验每句的配音时长。长视频会增加 API 调用量，超时后客户端会缩小批次并最多重试三次。
+
+可在字幕栏暂停、继续或取消。已发出的请求可能仍在服务端执行。中断后用同一视频、模型、服务地址和语速再次生成，即可自动从已完成的片段或润色批次继续。进度和字幕文本保存在本机 `%LOCALAPPDATA%\ShengHua\caption_resume`，生成成功后清除。当前未完成的片段需重新处理。
 
 ## 配音编辑与音频处理
 
@@ -44,7 +50,7 @@ py -3.12 -m venv .venv
 
 ## 本地数据与云端请求
 
-- 视频预览、时间轴编辑和视频渲染在本机完成。调用云端画面分析时，客户端发送采样后的压缩关键帧。在线配音会发送待合成的台词，阿里云声音克隆会发送选中的参考音频片段。
+- 视频预览、时间轴编辑和视频渲染在本机完成。调用云端画面分析时，客户端会按所选模型发送压缩关键帧或无声视频片段。在线配音会发送待合成的台词，阿里云声音克隆会发送选中的参考音频片段。
 - 项目和自动草稿保存素材路径、台词与编辑设置，密钥单独存储。分享项目或提交问题报告前，请检查素材路径、截图与台词中是否含有私人内容。
 - 密钥数据库及其 SQLite 日志文件已列入 Git 忽略规则。配音缓存位于本机的 `%LOCALAPPDATA%\ShengHua\tts_cache`。
 
@@ -58,7 +64,7 @@ python -m unittest discover -s tests -q
 .\build_exe.ps1
 ```
 
-构建完成后，可从 `dist/webview/OffVox.exe` 启动客户端。`release/` 下生成包含程序和第三方声明的 Windows 压缩包及 SHA-256 校验文件。桌面入口在 `desktop_app.py`，字幕和配音处理在 `app.py`，界面由 `shenghua_studio_redesign.html` 与 `web/` 提供。
+构建完成后，可从 `dist/webview/OffVox/OffVox.exe` 启动客户端。`release/` 下生成包含程序和第三方声明的 Windows 压缩包及 SHA-256 校验文件。桌面入口在 `desktop_app.py`，字幕和配音处理在 `app.py`，界面由 `shenghua_studio_redesign.html` 与 `web/` 提供。
 
 ## 许可证
 

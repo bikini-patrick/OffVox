@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $projectRoot
-$artifactVersion = 'v1.2.7'
+$artifactVersion = 'v1.2.8'
 
 python tools/prepare_tts_model.py
 if ($LASTEXITCODE -ne 0) { throw "Offline voice model preparation failed" }
@@ -9,11 +9,12 @@ if ($LASTEXITCODE -ne 0) { throw "Offline voice model preparation failed" }
 python -m PyInstaller --noconfirm --workpath build/webview --distpath dist/webview OffVox.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 
-$packageRoot = Join-Path $projectRoot 'build\package\OffVox'
+$packageRoot = Join-Path $projectRoot "build\package\OffVox-$artifactVersion"
 $releaseRoot = Join-Path $projectRoot 'release'
 $licenseTarget = Join-Path $packageRoot 'licenses'
 New-Item -ItemType Directory -Force -Path $packageRoot, $licenseTarget, $releaseRoot | Out-Null
-Copy-Item '.\dist\webview\OffVox.exe' $packageRoot
+Copy-Item '.\dist\webview\OffVox\OffVox.exe' $packageRoot
+Copy-Item '.\dist\webview\OffVox\_internal' $packageRoot -Recurse -Force
 Copy-Item '.\LICENSE', '.\README.md', '.\THIRD_PARTY_NOTICES.md' $packageRoot
 Copy-Item '.\packaging\licenses\*' $licenseTarget -Force
 

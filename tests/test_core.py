@@ -237,7 +237,7 @@ class AIProviderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder)/"frame.jpg"
             image.write_bytes(b"frame")
-            with mock.patch.object(app, "sample_video_frames", return_value=(8, [(t,image) for t in frames])), mock.patch.object(app, "api_chat_completion", side_effect=reply) as chat:
+            with mock.patch.object(app,"media_duration",return_value=8), mock.patch.object(app, "sample_video_frames", return_value=(8, [(t,image) for t in frames])), mock.patch.object(app, "api_chat_completion", side_effect=reply) as chat:
                 cues = app.generate_visual_caption_cues(image, app.AIProviderConfig("本地视觉模型", "local", "http://localhost", "test"), lambda _: None)
         self.assertEqual(chat.call_count, 2)
         self.assertEqual([(c.start,c.end,c.text) for c in cues], [(0,1.5,"男子开门"),(1.5,4.25,"男子进屋")])
@@ -255,7 +255,7 @@ class AIProviderTests(unittest.TestCase):
             image = Path(folder) / "frame.jpg"
             image.write_bytes(b"frame")
             frames = [(1.5 + i*3, image) for i in range(7)]
-            with mock.patch.object(app, "sample_video_frames", return_value=(21, frames)), mock.patch.object(
+            with mock.patch.object(app,"media_duration",return_value=21), mock.patch.object(app, "sample_video_frames", return_value=(21, frames)), mock.patch.object(
                 app, "api_chat_completion", side_effect=[json.dumps({"items": value}) for value in responses]
             ) as chat:
                 cues = app.generate_visual_caption_cues(image, app.AIProviderConfig(
@@ -287,6 +287,28 @@ class AIProviderTests(unittest.TestCase):
                 cues=app.generate_visual_caption_cues(video,config,lambda _:None)
         self.assertEqual([(c.start,c.end,c.text) for c in cues],[(0,6,sequence)])
 
+    def test_deepseek_caption_timeout_retries_only_current_request(self):
+        import io
+        import json
+        import urllib.error
+        config = app.AIProviderConfig("DeepSeek API","test","https://api.deepseek.com","deepseek-flash")
+        success = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+        progress = []
+        with mock.patch("urllib.request.urlopen", side_effect=[TimeoutError(),success]) as send:
+            self.assertEqual(app.api_chat_completion(config,[],caption_progress=progress.append),"ok")
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(json.loads(send.call_args.args[0].data)["thinking"]["type"],"disabled")
+            self.assertEqual(len([msg for msg in progress if msg]),1)
+        with mock.patch("time.sleep"), mock.patch("urllib.request.urlopen",side_effect=urllib.error.URLError(TimeoutError())) as send:
+            with self.assertRaisesRegex(RuntimeError,"重试后仍无响应"):
+                app.api_chat_completion(config,[],caption_progress=progress.append)
+            self.assertEqual(send.call_count,4)
+        denied = urllib.error.HTTPError(config.base_url,401,"unauthorized",{},io.BytesIO(b"denied"))
+        with mock.patch("urllib.request.urlopen",side_effect=denied) as send:
+            with self.assertRaisesRegex(RuntimeError,"401"):
+                app.api_chat_completion(config,[],caption_progress=progress.append)
+            self.assertEqual(send.call_count,1)
+
     def test_visual_caption_request_contains_images_and_timestamps(self) -> None:
         config = app.AIProviderConfig("DeepSeek API", "secret", "https://api.deepseek.com", "deepseek-flash")
         with tempfile.TemporaryDirectory() as name:
@@ -301,10 +323,10 @@ class AIProviderTests(unittest.TestCase):
                 return '{"items":[{"index":0,"text":"一只猫坐在窗边"},{"index":1,"text":"猫跳下窗台"}]}'
 
             with (
-                mock.patch.object(app, "sample_video_frames", return_value=(6.0, [(1.5, frame_a), (4.5, frame_b)])),
+                mock.patch.object(app,"media_duration",return_value=6), mock.patch.object(app, "sample_video_frames", return_value=(6.0, [(1.5, frame_a), (4.5, frame_b)])),
                 mock.patch.object(app, "api_chat_completion", side_effect=fake_chat),
             ):
-                result = app.generate_visual_caption_cues(Path("silent.mp4"), config, lambda _message: None)
+                result = app.generate_visual_caption_cues(frame_a, config, lambda _message: None)
 
         user_content = captured[1]["content"]
         self.assertIsInstance(user_content, list)

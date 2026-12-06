@@ -28,9 +28,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='OffVox',
     debug=False,
     bootloader_ignore_signals=False,
@@ -47,3 +46,5 @@ exe = EXE(
     version='packaging\\windows\\version_info.txt',
     icon=['assets\\app.ico'],
 )
+
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='OffVox')

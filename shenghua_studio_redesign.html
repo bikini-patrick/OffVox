@@ -66,6 +66,14 @@
         .playing-wave {
             animation: pulseBar 1.2s ease-in-out infinite;
         }
+        #captionControls:not([hidden]) {display:flex;gap:6px;align-items:center;flex-shrink:0}
+        #captionControls button {border-radius:7px;padding:5px 10px;font-size:12px;background:#7084e220;color:#86b7ff}
+        #captionControls button:last-child {color:#fc8c99;background:#fb718516}
+        html[data-theme="light"] #captionControls button {color:#244fca}
+        html[data-theme="light"] #captionControls button:last-child {color:#ac2544}
+        #captionControls button:disabled {opacity:.5}
+        #scriptToolbar:has(#captionControls:not([hidden])) {flex-wrap:wrap;height:auto;min-height:44px;padding-block:5px;gap:5px}
+        #scriptToolbar:has(#captionControls:not([hidden])) #scriptStatus {order:3;flex-basis:100%;white-space:normal;overflow-wrap:anywhere}
         #scriptStatus { flex: 1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; color:#93c5fd; }
         #scriptStatus:not(:empty) { margin:0 10px; }
         .inline-feedback { flex-shrink:0; font-size:11px; line-height:1.5; color:#a1a1aa; overflow-wrap:anywhere; }
@@ -312,6 +320,15 @@
             & #workspaceRail .nav-rail-btn[aria-pressed=true] {border-color:#93c5fd}
             & #exportModal>div {background:var(--panel)}
         }
+
+        #launchIntro {position:fixed;inset:0;z-index:1000;overflow:hidden;color:#f7f7fa}
+        #launchIntro[hidden]{display:none}
+        #launchVeil {position:absolute;inset:0;background:radial-gradient(ellipse at 50% 46%,#191a2c 0%,#101016 44%,#0e0e12 100%)}
+        #launchBrand {position:absolute;top:0;left:0;display:flex;align-items:center;gap:17px;transform:translate(calc(50vw - 50%),calc(50vh - 32px)) scale(.96);opacity:.15;transform-origin:0 0;will-change:transform,opacity;white-space:nowrap}
+        #launchIcon {display:flex;align-items:center;justify-content:center;gap:3px;width:64px;height:64px;border-radius:19px;background:linear-gradient(135deg,#4087ff,#5143e8);box-shadow:0 4px 25px #394fdf32}
+        #launchIcon i {display:block;width:4px;height:var(--h);border-radius:4px;background:white}
+        #launchWord strong {font:700 32px/1.1 "Microsoft YaHei UI",sans-serif;letter-spacing:.01em}
+        #launchWord small {font:600 12px/20px "Segoe UI",sans-serif;letter-spacing:.03em;color:#b0c7ff;border:1px solid #49649c;border-radius:6px;padding:0 6px;margin-left:8px;vertical-align:middle}
         .brand-title-row {line-height:1.15}
         .brand-title-row + div {margin-top:3px}
         .brand-pro-badge {
@@ -358,12 +375,18 @@
 <body class="bg-studio-950 text-zinc-100 font-sans antialiased h-screen w-screen overflow-hidden flex flex-col select-none">
 
     <!-- ==================== 顶部导航栏 ==================== -->
+    <div id="launchIntro" hidden aria-hidden="true">
+        <div id="launchVeil"></div><div id="launchBrand">
+            <div id="launchIcon"><i style="--h:10px"></i><i style="--h:21px"></i><i style="--h:35px"></i><i style="--h:24px"></i><i style="--h:14px"></i></div>
+            <div id="launchWord"><strong>画外声</strong><small>OffVox</small></div>
+        </div>
+    </div>
     <header class="h-13 min-h-[52px] bg-studio-900/95 border-b border-white/[0.06] px-3 sm:px-4 flex items-center justify-between shrink-0 z-30">
         <!-- 左侧：品牌 Logo + 项目状态 + 撤销/重做 -->
         <div class="flex items-center gap-2.5 sm:gap-3">
             <!-- 品牌标识 -->
             <div class="flex items-center gap-2.5">
-                <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-600/20">
+                <div id="brandIcon" class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-600/20">
                     <i data-lucide="audio-waveform" class="w-4 h-4 text-white"></i>
                 </div>
                 <div class="leading-tight">
@@ -395,6 +418,8 @@
             </div>
         </div>
 
+        <span id="startupStatus" role="status" hidden class="text-xs text-zinc-400">正在加载工作区…</span>
+        <button id="retryStartup" hidden type="button" class="text-xs text-blue-400" onclick="location.reload()">重新加载</button>
         <div id="titlebarDrag" class="pywebview-drag-region flex-1 self-stretch"
              ondblclick="window.pywebview.api.toggle_maximize_window()" aria-hidden="true"></div>
 
@@ -685,6 +710,10 @@
 
                     <div id="multiSelectBar" hidden><button id="batchDelete" onclick="deleteSelectedCues()"></button><button onclick="multiSelection.clear();renderSubtitles()">取消多选</button></div>
                     <span id="scriptStatus" role="status" aria-live="polite"></span>
+                    <div id="captionControls" hidden>
+                        <button type="button" id="pauseCaption" title="暂停后，当前请求完成时会保留结果">暂停</button>
+                        <button type="button" id="cancelCaption" title="取消后，再次生成可从已完成的片段继续">取消解析</button>
+                    </div>
                     <div class="flex items-center gap-2">
                         <!-- AI 助手下拉菜单 (收纳：生成字幕 / 润色控字数 / 一键翻译) -->
                         <div class="relative">
@@ -1583,7 +1612,7 @@
 
         // 快捷键支持（空格播放/暂停、Ctrl+Z 撤销、Ctrl+Y 重做）
         document.addEventListener('keydown', (e) => {
-            if(document.querySelector('dialog.studio-dialog[open],#exitConfirmDialog[open]') || e.target.closest('#scriptSplitter'))return;
+            if(document.body.hasAttribute('aria-busy') || document.querySelector('dialog.studio-dialog[open],#exitConfirmDialog[open]') || e.target.closest('#scriptSplitter'))return;
             if (e.code === 'Space' && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
                 e.preventDefault();
                 togglePlay();

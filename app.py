@@ -881,6 +881,8 @@ def api_chat_completion(
     *,
     json_output: bool = False,
     timeout: float = 90.0,
+    caption_progress: Callable[[str], None] | None = None,
+    adaptive: bool = False,
 ) -> str:
     """Call an OpenAI-compatible chat/vision endpoint without an SDK dependency."""
     if not config.enabled:
@@ -899,6 +901,10 @@ def api_chat_completion(
     }
     if json_output:
         payload["response_format"] = {"type": "json_object"}
+    retry_caption = caption_progress is not None
+    if (retry_caption and config.provider == "DeepSeek API" and urllib.parse.urlsplit(config.base_url).hostname == "api.deepseek.com"
+            and config.model.strip().lower() in {"deepseek-flash","deepseek-v4-flash","deepseek-v4-flash-vision-exp"}):
+        payload["thinking"] = {"type": "disabled"}
     request = urllib.request.Request(
         ai_chat_endpoint(config.base_url),
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -909,16 +915,47 @@ def api_chat_completion(
         },
         method="POST",
     )
+    def send():
+        with urllib.request.urlopen(request, timeout=max(timeout, 180) if retry_caption else timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    control = getattr(caption_progress, "control", None)
+    attempts = 4 if retry_caption and not adaptive else 1
+    for attempt in range(attempts):
+        if retry_caption:
+            caption_progress("")
+        try:
+            data = control.request(send) if control is not None else send()
+            # A gateway can report a timeout in JSON after sending HTTP 200.
+            if retry_caption and isinstance(data, dict) and isinstance(data.get("error"), dict):
+                info = data["error"]
+                detail = str(info.get("message") or info.get("code") or "")
+                if re.search(r"timed?[_ -]?out|超时", detail, re.I):
+                    raise TimeoutError(detail)
+                raise RuntimeError(f"{config.provider} 返回错误：{detail[:240]}")
+            break
+        except urllib.error.HTTPError as error:
+            if not retry_caption or error.code not in (408, 502, 503, 504):
+                detail = error.read(800).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"{config.provider} 返回 HTTP {error.code}：{detail or error.reason}") from error
+            error.close()
+            cause = error
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, TimeoutError):
+                raise RuntimeError(f"无法连接 {config.provider}：{error.reason}") from error
+            cause = error
+        except TimeoutError as error:
+            cause = error
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError(f"{config.provider} 返回了无法解析的响应。") from error
+        if adaptive:
+            raise TimeoutError(f"{config.provider} 解析超时或网关不可用") from cause
+        if attempt + 1 == attempts:
+            hint = "，当前步骤重试后仍无响应，请稍后重试。" if retry_caption else "，请稍后重试。"
+            raise RuntimeError(f"{config.provider} 请求超时{hint}") from cause
+        caption_progress(f"{config.provider} 请求超时，重试 {attempt+1}/3…")
+        time.sleep(2**attempt)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        detail = error.read(800).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"{config.provider} 返回 HTTP {error.code}：{detail or error.reason}") from error
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"无法连接 {config.provider}：{error.reason}") from error
-    try:
-        data = json.loads(body)
         content = data["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
         raise RuntimeError(f"{config.provider} 返回了无法解析的响应。") from error
@@ -962,48 +999,65 @@ def _parse_json_object(value: str) -> dict[str, object]:
     return result
 
 
-def sample_video_frames(
-    video: Path,
-    work_dir: Path,
-    progress: Callable[[str], None],
-    *,
-    max_frames: int = 24,
-) -> tuple[float, list[tuple[float, Path]]]:
-    """Extract evenly spaced, compressed JPEGs for visual understanding."""
+def sample_video_frames(video, work_dir, progress, *, offset, duration):
+    """Decode once per segment. Keep motion at 2 s intervals and stills at 5 s."""
+    from PIL import Image, ImageChops, ImageStat
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    duration = media_duration(ffmpeg, video)
-    if duration <= 0:
-        raise ValueError("视频时长无效，无法生成内容字幕。")
-    work_dir.mkdir(parents=True, exist_ok=True)
-    count = min(max_frames, max(1, math.ceil(duration / 3.0)))
-    times = [max(0.0, min(duration - 0.05, duration * (index + 0.5) / count)) for index in range(count)]
-    frames: list[tuple[float, Path]] = []
-    for index, timestamp in enumerate(times):
-        progress(f"正在抽取关键画面（{index + 1}/{count}）…")
-        target = work_dir / f"frame-{index:03d}.jpg"
-        run(
-            [
-                ffmpeg,
-                "-y",
-                "-ss",
-                f"{timestamp:.3f}",
-                "-i",
-                str(video),
-                "-frames:v",
-                "1",
-                "-update",
-                "1",
-                "-vf",
-                "scale=768:-2:force_original_aspect_ratio=decrease",
-                "-q:v",
-                "5",
-                str(target),
-            ]
-        )
-        if not target.is_file() or target.stat().st_size == 0:
-            raise RuntimeError(f"无法抽取 {seconds_to_time(timestamp)} 的视频画面。")
-        frames.append((timestamp, target))
+    progress("分析画面变化")
+    command = [ffmpeg, "-nostdin", "-y", "-ss", str(offset), "-t", str(duration),
+               "-i", str(video), "-map", "0:v:0", "-an", "-vf",
+               "fps=1:round=up,scale=w='min(768,iw)':h='min(768,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+               "-q:v", "5", str(work_dir / "frame-%03d.jpg")]
+    run(command)
+    frames = []
+    previous = None
+    for index, path in enumerate(sorted(work_dir.glob("frame-*.jpg"))):
+        if index >= duration:
+            break
+        if frames and index - last < 2:
+            continue
+        with Image.open(path) as image:
+            thumb = image.convert("L").resize((96, 54))
+        if previous is not None and index - last < 5:
+            diff = ImageStat.Stat(ImageChops.difference(thumb, previous))
+            if diff.rms[0] < 10:
+                continue
+        frames.append((min(index + 0.5, duration), path))
+        previous, last = thumb, index
+    if not frames:
+        raise RuntimeError(f"无法抽取 {seconds_to_time(offset)} 的视频画面。")
     return duration, frames
+
+
+def process_ranges(total, size, process, progress, *, seconds=False, start=0):
+    """Advance only after a successful request. Retry a smaller prefix on timeout."""
+    while start < total:
+        end = min(total, start + size)
+        for attempt in range(4):
+            progress("")
+            try:
+                process(start, end)
+                break
+            except TimeoutError as error:
+                if attempt == 3:
+                    raise RuntimeError("解析重试 3 次后仍超时，请稍后再试。") from error
+                if seconds:
+                    if end - start >= 4:
+                        end = (start + end) / 2
+                    unit = f"{end-start:.1f} 秒"
+                else:
+                    end = start + math.ceil((end-start)/2)
+                    unit = f"{end-start} 项"
+                progress(f"请求超时，按 {unit} 重试 {attempt+1}/3")
+                control = getattr(progress, "control", None)
+                if control:
+                    control.cancelled.wait(2**attempt)
+                    control.checkpoint()
+                else:
+                    time.sleep(2**attempt)
+        if attempt:
+            size = end - start
+        start = end
 
 
 def visual_caption_boundaries(frame_times: list[float], duration: float) -> list[float]:
@@ -1098,28 +1152,33 @@ def visual_items_to_cues(
     return cues
 
 
-def narrate_events(cues, config, rate, progress, *, force=False):
+def narrate_events(cues, config, rate, progress, *, force=False, resume=None, save=None):
     """Edit the observed events together, retaining source intervals and real pauses."""
     if len(cues) < 3 and not force and all(len(c.text)<=caption_limits([c.start,c.end],rate)[0] for c in cues):
         return cues
     progress("正在串联动作、合并重复描述并校对旁白时长…")
-    result = []
-    for start in range(0, len(cues), 36):
-        batch = cues[start:start+36]
+    cursor, result = resume or (0, [])
+    outline = [c.text[:60] for c in cues[::max(1, math.ceil(len(cues)/16))]]
+
+    def review(start, stop):
+        progress(f"全文润色 {start+1}–{stop}/{len(cues)}")
+        batch = cues[start:stop]
         records = [dict(index=i, start=c.start, end=c.end, text=c.text) for i,c in enumerate(batch)]
         prompt = (
             "为无声视频撰写可以从头连读的中文旁白。输入是按时间排列的观察记录。先找出主体和动作发展的顺序，"
             "将同一动作的铺垫、变化、结果合写成自然句，保留重要转折。不要连续重复主语，也不要逐项罗列背景。"
             "不补造动机、对白、物种或因果。不同场景分开，超过一秒的空档不要跨越。"
+            "outline、previous 和 following 仅作衔接参考，只改写 observations。避免复述上段。"
             "每项用 index 和 end_index 引用一段连续记录，所有记录均须覆盖，无意义的背景可用空 text。"
             f"含标点每秒最多 {3.5*max(.5,min(1.,1+int(rate.rstrip('%'))/100)):.2f} 字，每段留约0.25秒停顿且最多36字。"
             '返回 JSON {"items":[{"index":0,"end_index":1,"text":"…"}]}。'
         )
         history = [c.text for c in result[-2:]]
         messages = [{"role":"system","content":prompt},{"role":"user","content":
-                     json.dumps(dict(previous=history, observations=records),ensure_ascii=False)}]
+                     json.dumps(dict(outline=outline, previous=history, observations=records,
+                                     following=[c.text for c in cues[stop:stop+2]]),ensure_ascii=False)}]
         for attempt in range(2):
-            reply = api_chat_completion(config,messages,json_output=True,timeout=120)
+            reply = api_chat_completion(config,messages,json_output=True,timeout=180,caption_progress=progress,adaptive=True)
             try:
                 spans = caption_spans(reply,0,len(batch))
                 edited = []
@@ -1138,24 +1197,23 @@ def narrate_events(cues, config, rate, progress, *, force=False):
                 if attempt:
                     raise RuntimeError(f"连贯旁白校对失败：{exc}") from exc
                 messages.extend([{"role":"assistant","content":reply},{"role":"user","content":str(exc)}])
+        if save:
+            save(stop, result)
+
+    process_ranges(len(cues), 36, review, progress, start=cursor)
     return result
 
 
-def video_observations(video,config,rate,progress):
-    ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
-    duration=media_duration(ffmpeg,video)
-    if not math.isfinite(duration) or duration<=0:
-        raise ValueError("视频时长无效。")
-    # Balance the segments to avoid sending an undecodable subsecond tail.
-    parts=math.ceil(duration/90)
-    cues=[]
-    with tempfile.TemporaryDirectory(prefix="shenghua-video-") as folder:
-        clip=Path(folder)/"clip.mp4"
-        for i in range(parts):
-            offset=duration*i/parts
-            length=duration*(i+1)/parts-offset
-            progress(f"正在准备并发送无声视频（{i+1}/{parts}）…")
-            run([ffmpeg,"-y","-ss",str(offset),"-i",str(video),"-t",str(length),"-map","0:v:0",
+def video_observations(video, config, progress, offset, duration, context):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    cues = []
+    with tempfile.TemporaryDirectory(prefix="offvox-video-") as folder:
+        clip = Path(folder) / "clip.mp4"
+
+        def analyze(start, stop):
+            length = stop - start
+            progress("分析无声视频")
+            run([ffmpeg,"-y","-ss",str(offset+start),"-i",str(video),"-t",str(length),"-map","0:v:0",
                  "-an","-sn","-dn","-map_metadata","-1","-vf",
                  "fps=4,scale=768:768:force_original_aspect_ratio=decrease:force_divisible_by=2",
                  "-c:v","libx264","-pix_fmt","yuv420p","-crf","24","-maxrate","480k","-bufsize","480k",
@@ -1165,10 +1223,10 @@ def video_observations(video,config,rate,progress):
                     "记录场景或动作发生变化的起止秒数，用片段内时间。同一动作写成一句，背景不单列，允许留白。"
                     "仅描述确实可见的事，不提及视频中的声音。每秒约3个汉字，最多36字。"
                     '返回 JSON {"items":[{"start":0,"end":4.2,"text":"…"}]}。'
-                    +"前段末尾仅用于衔接："+json.dumps([c.text for c in cues[-2:]],ensure_ascii=False))
+                    +"前段末尾仅用于衔接："+json.dumps(context + [c.text for c in cues[-2:]],ensure_ascii=False))
             messages=[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,"+encoded},"fps":4},
                                                  {"type":"text","text":prompt}]}]
-            reply=api_chat_completion(config,messages,json_output=True,timeout=180)
+            reply=api_chat_completion(config,messages,json_output=True,timeout=180,caption_progress=progress,adaptive=True)
             items=_parse_json_object(reply).get("items")
             if not isinstance(items,list):
                 raise ValueError("视频模型没有返回带时间的观察记录。")
@@ -1185,23 +1243,20 @@ def video_observations(video,config,rate,progress):
                     raise ValueError("视频模型返回的字幕正文无效。")
                 text=to_simplified_chinese(row["text"].strip())
                 if text:
-                    cues.append(Cue(offset+left,offset+right,text))
-    if not cues:
-        raise ValueError("视频模型未识别到可生成旁白的动作。")
-    return narrate_events(cues,config,rate,progress,force=True)
+                    cues.append(Cue(start+left,start+right,text))
+
+        process_ranges(duration, duration, analyze, progress, seconds=True)
+    return cues
 
 
-def generate_visual_caption_cues(
-    video: Path,
-    config: AIProviderConfig,
-    progress: Callable[[str], None],
-    *, rate: str = "+0%",
-) -> list[Cue]:
-    """Generate timed Chinese content captions from sampled video frames."""
+def generate_visual_caption_cues(video, config, progress, *, rate="+0%", report=None, control=None):
+    from caption_pipeline import analyze_video
     if not config.enabled:
-        raise ValueError("请选择 Qwen API、DeepSeek API 或 OpenAI API 视觉模型。")
-    if config.provider == "Qwen API" and re.match(r"^qwen(?:[234](?:[.]\d+)?-vl|3[.][5678]|4-max|-vl)",config.model.lower()):
-        return video_observations(video,config,rate,progress)
+        raise ValueError("请先选择支持视觉输入的模型。")
+    return analyze_video(video, config, progress, rate, report, control)
+
+
+def frame_observations(video, config, rate, progress, offset, duration, context):
     system = (
         "你是无声视频的中文内容字幕编写器。根据按时间顺序提供的视频画面，描述观众实际能看到的"
         "场景、人物动作和明显变化。文字应客观、简洁、自然，适合直接作为屏幕字幕和旁白。"
@@ -1215,27 +1270,25 @@ def generate_visual_caption_cues(
         '返回 JSON，例如 {"items":[{"index":0,"end_index":2,"text":"…"},{"index":3,"text":""}]}。'
     )
     with tempfile.TemporaryDirectory(prefix="shenghua-vision-") as temp_name:
-        duration, frames = sample_video_frames(video, Path(temp_name), progress)
+        duration, frames = sample_video_frames(video, Path(temp_name), progress, offset=offset, duration=duration)
         boundaries = visual_caption_boundaries([t for t, _ in frames], duration)
         limits = caption_limits(boundaries, rate)
         all_items: list[object] = []
         previous_lines = []
-        batch_size = 6
-        total_batches = math.ceil(len(frames) / batch_size)
-        for batch_number, start in enumerate(range(0, len(frames), batch_size), start=1):
-            batch = frames[start : start + batch_size]
+        batch_size = 3 if config.provider == "DeepSeek API" else 6
+        def analyze(start, stop):
+            batch = frames[start:stop]
             user_content: list[dict[str, object]] = [
                 {
                     "type": "text",
                     "text": (
-                        f"视频总时长 {seconds_to_time(duration)}。以下是第 {batch_number}/{total_batches} 组"
+                        f"视频总时长 {seconds_to_time(duration)}。以下是本段第 {start+1} 至 {stop} 张"
                         "按时间顺序采样的画面。为本组撰写连贯的简体中文旁白，只输出约定 JSON。"
-                        + ("上组已写的台词仅供衔接，不要复述：" + json.dumps(previous_lines[-2:], ensure_ascii=False) if previous_lines else "")
+                        + ("上组已写的台词仅供衔接，不要复述：" + json.dumps(context + previous_lines[-2:], ensure_ascii=False) if context or previous_lines else "")
                     ),
                 }
             ]
-            for offset, (timestamp, frame_path) in enumerate(batch):
-                index = start + offset
+            for index, (timestamp, frame_path) in enumerate(batch, start):
                 encoded = base64.b64encode(frame_path.read_bytes()).decode("ascii")
                 user_content.append(
                     {"type": "text", "text": (
@@ -1250,7 +1303,7 @@ def generate_visual_caption_cues(
                         "image_url": {"url": f"data:image/jpeg;base64,{encoded}", "detail": "low"},
                     }
                 )
-            progress(f"正在用 {config.provider} 理解视频画面（{batch_number}/{total_batches}）…")
+            progress(f"正在用 {config.provider} 理解视频画面（{stop}/{len(frames)}）…")
             content = api_chat_completion(
                 config,
                 [
@@ -1258,7 +1311,7 @@ def generate_visual_caption_cues(
                     {"role": "user", "content": user_content},
                 ],
                 json_output=True,
-                timeout=120,
+                timeout=180, caption_progress=progress, adaptive=True,
             )
             spans = caption_spans(content, start, len(batch))
             texts = {}
@@ -1275,14 +1328,15 @@ def generate_visual_caption_cues(
             # dense sequence to fit isolated frame intervals.
             if sum(bool(text) for text in texts.values()) >= 3:
                 overlong.clear()
-            if overlong:
-                progress(f"正在按配音时长精简 {len(overlong)} 条字幕…")
+            def shorten(first, last):
+                group = overlong[first:last]
+                progress(f"正在按配音时长精简 {len(group)} 条字幕…")
                 revised = api_chat_completion(config, [
                     {"role": "system", "content": "只压缩提供的字幕，每句保留核心事实，保留与 context 的衔接，写成自然短句。"
                      "每条 text 含标点不得超过 limit，不得添加说明。返回 JSON 对象 items，每项含原 index 和 text。"},
-                    {"role": "user", "content": json.dumps(overlong, ensure_ascii=False)},
-                ], json_output=True, timeout=120)
-                for index, text in validate_caption_batch(revised, {r["index"] for r in overlong}).items():
+                    {"role": "user", "content": json.dumps(group, ensure_ascii=False)},
+                ], json_output=True, timeout=180, caption_progress=progress, adaptive=True)
+                for index, text in validate_caption_batch(revised, {r["index"] for r in group}).items():
                     if not text or len(text) > span_limits[index]:
                         # Fall back only to a complete clause, never cut a word in half.
                         first_clause = re.split(r"[，,。！？!?；;]", texts[index], maxsplit=1)[0].strip()
@@ -1290,16 +1344,17 @@ def generate_visual_caption_cues(
                             raise RuntimeError(f"第 {index+1} 段限 {span_limits[index]} 字，模型未能给出合适的短句，请重试。")
                         text = first_clause
                     texts[index] = text
+
+            if overlong:
+                process_ranges(len(overlong), len(overlong), shorten, progress)
             for index, text in texts.items():
                 if text:
                     previous_lines.append(text)
                 # Identical entries within a span become one cue and one TTS request.
                 all_items.extend({"index": slot, "text": text}
                                  for slot in range(index, spans[index][0] + 1))
-    cues = visual_items_to_cues([timestamp for timestamp, _path in frames], duration, all_items)
-    if not cues:
-        raise ValueError("视觉模型没有生成可用的内容字幕，请更换模型或手动添加字幕。")
-    return narrate_events(cues,config,rate,progress)
+        process_ranges(len(frames), batch_size, analyze, progress)
+    return visual_items_to_cues([timestamp for timestamp, _ in frames], duration, all_items)
 
 
 def render(

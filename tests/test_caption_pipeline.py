@@ -20,6 +20,45 @@ class LongVideoTests(unittest.TestCase):
         self.cfg = app.AIProviderConfig("OpenAI API", "dummy-key", "http://localhost", "vision")
         self.enterContext(patch.object(app, "tts_cache_root", return_value=self.root / "tts"))
 
+    def test_six_character_limit_at_frame_thirteen_does_not_abort(self):
+        frames = [(1 + 2*i, self.video) for i in range(14)]
+        calls = []
+        def reply(cfg, messages, **kwargs):
+            calls.append(messages)
+            if isinstance(messages[1]["content"], list):
+                ids = [int(part["text"].split("，")[0][6:]) for part in
+                       messages[1]["content"][1:] if part["type"] == "text"]
+                rows = [dict(index=i, text=f"动作{i}" if i<12 else
+                             ("小动物警觉地站在草地上" if i==12 else "离开")) for i in ids]
+            elif messages[1]["content"].startswith("["):
+                rows = [dict(index=12, text="小动物警觉地站立")]
+            else:
+                rows = json.loads(messages[1]["content"])["observations"]
+                self.assertEqual(rows[12]["limit"], 6)
+                if len(messages)>2:
+                    self.assertIn("最多 6 字", messages[-1]["content"])
+            return json.dumps(dict(items=rows))
+        with patch.object(app, "media_duration", return_value=28), \
+             patch.object(app, "sample_video_frames", return_value=(28, frames)), \
+             patch.object(app, "api_chat_completion", side_effect=reply):
+            cues = app.generate_visual_caption_cues(self.video, self.cfg, lambda _: None)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(cues), 14)
+        self.assertEqual(cues[12], app.Cue(24, 26, "小动物警觉地站立"))
+        self.assertEqual(cues[13], app.Cue(26, 28, "离开"))
+
+    def test_complete_clause_and_invalid_second_review(self):
+        self.assertEqual(app.fit_caption(6, "狐獴抬起头来。"), "狐獴抬起头来")
+        self.assertEqual(app.fit_caption(6, "狐獴抬头，环顾四周。"), "狐獴抬头")
+        cues = [app.Cue(0, 2, "狐獴站在远处的草地中"), app.Cue(2, 5, "转身")]
+        answer = json.dumps(dict(items=[dict(index=0, text="狐獴警觉地站在原地"),
+                                       dict(index=1, text="转身离开")]))
+        with patch.object(app, "api_chat_completion", side_effect=[answer, "{}"]):
+            result = app.narrate_events(cues, self.cfg, "+0%", lambda _: None)
+        self.assertEqual(result[1], app.Cue(2, 5, "转身离开"))
+        self.assertEqual(result[0].start, 0)
+        self.assertEqual(result[0].end, 2)
+
     def test_resume_after_interruption_and_review(self):
         self.enterContext(patch.object(app, "media_duration", return_value=121))
         logs, offsets = [], []

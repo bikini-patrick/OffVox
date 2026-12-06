@@ -568,7 +568,15 @@ class Api:
                     cues = core.generate_visual_caption_cues(
                         video, cfg, progress, rate=data.get("tts",{}).get("rate","+0%"),
                         report=progress, control=self._caption_controls[token])
-                    return [asdict(c) for c in cues]
+                    rate = data.get("tts", {}).get("rate", "+0%")
+                    rows_out = []
+                    for cue in cues:
+                        row = asdict(cue)
+                        limit = core.caption_limits([cue.start, cue.end], rate)[0]
+                        if len(cue.text) > limit:
+                            row["reviewLimit"] = limit
+                        rows_out.append(row)
+                    return rows_out
                 result=[]
                 for start in range(0,len(rows),24):
                     progress("正在处理脚本",100*start/len(rows))

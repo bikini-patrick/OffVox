@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 2, 8, 0),
-    prodvers=(1, 2, 8, 0),
+    filevers=(1, 2, 9, 0),
+    prodvers=(1, 2, 9, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,11 +16,11 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'OffVox'),
           StringStruct('FileDescription', '画外声 · AI 视频配音工作台'),
-          StringStruct('FileVersion', '1.2.8'),
+          StringStruct('FileVersion', '1.2.9'),
           StringStruct('InternalName', 'OffVox'),
           StringStruct('OriginalFilename', 'OffVox.exe'),
           StringStruct('ProductName', '画外声 · AI 视频配音工作台'),
-          StringStruct('ProductVersion', '1.2.8'),
+          StringStruct('ProductVersion', '1.2.9'),
         ],
       )
     ]),

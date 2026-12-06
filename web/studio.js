@@ -389,7 +389,14 @@ async function runAction(kind,extra={}){
         if(kind==="export")exportJob=token;
         return api().task(kind,token,data);
     },result=>{
-        if(["translate","polish","captions"].includes(kind)){saveHistory();subtitles=normalize(result);refreshCues();showToast(({captions:"字幕已生成",polish:"脚本已润色",translate:"翻译已完成"})[kind],"success",kind)}
+        if(["translate","polish","captions"].includes(kind)){
+            saveHistory();subtitles=normalize(result);refreshCues();
+            const review=kind==="captions"?result.flatMap((row,i)=>row.reviewLimit==null?[]:[i+1]):[];
+            if(review.length){
+                const ids=review.slice(0,5).join("、")+(review.length>5?" 等":"");
+                showToast("已生成 "+result.length+" 条字幕，第 "+ids+" 条可能读得过快，请在配音前精简。","warn",kind);
+            }else showToast(({captions:"字幕已生成",polish:"脚本已润色",translate:"翻译已完成"})[kind],"success",kind);
+        }
         if(kind==="preview"||kind==="retake"){
             if(kind==="retake"){player.pause();changed();seekTime(extra.cueStart||0)}
             audition.src=result.url;audition.play();scheduleCuePlan(true);

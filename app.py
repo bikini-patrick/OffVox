@@ -1152,6 +1152,22 @@ def visual_items_to_cues(
     return cues
 
 
+def fit_caption(limit, *candidates):
+    """Prefer complete lines, then a clause. Keep unresolved text for manual review."""
+    options = [t.strip() for t in candidates if t and t.strip()]
+    for text in options:
+        if len(text) <= limit:
+            return text
+        plain = text.rstrip("。！？!?.，,；;…")
+        if plain and len(plain) <= limit:
+            return plain
+    for text in options:
+        clause = re.split(r"[，,。！？!?；;]", text, maxsplit=1)[0].strip()
+        if 2 <= len(clause) <= limit:
+            return clause
+    return min(options, key=len) if options else ""
+
+
 def narrate_events(cues, config, rate, progress, *, force=False, resume=None, save=None):
     """Edit the observed events together, retaining source intervals and real pauses."""
     if len(cues) < 3 and not force and all(len(c.text)<=caption_limits([c.start,c.end],rate)[0] for c in cues):
@@ -1163,13 +1179,14 @@ def narrate_events(cues, config, rate, progress, *, force=False, resume=None, sa
     def review(start, stop):
         progress(f"全文润色 {start+1}–{stop}/{len(cues)}")
         batch = cues[start:stop]
-        records = [dict(index=i, start=c.start, end=c.end, text=c.text) for i,c in enumerate(batch)]
+        records = [dict(index=i, start=c.start, end=c.end, text=c.text,
+                        limit=caption_limits([c.start, c.end], rate)[0]) for i,c in enumerate(batch)]
         prompt = (
             "为无声视频撰写可以从头连读的中文旁白。输入是按时间排列的观察记录。先找出主体和动作发展的顺序，"
             "将同一动作的铺垫、变化、结果合写成自然句，保留重要转折。不要连续重复主语，也不要逐项罗列背景。"
             "不补造动机、对白、物种或因果。不同场景分开，超过一秒的空档不要跨越。"
             "outline、previous 和 following 仅作衔接参考，只改写 observations。避免复述上段。"
-            "每项用 index 和 end_index 引用一段连续记录，所有记录均须覆盖，无意义的背景可用空 text。"
+            "单条不得超过 limit 字，短时段可与相邻连续动作合写，按合并时长计算字数。每项用 index 和 end_index 引用一段连续记录，所有记录均须覆盖，无意义的背景可用空 text。"
             f"含标点每秒最多 {3.5*max(.5,min(1.,1+int(rate.rstrip('%'))/100)):.2f} 字，每段留约0.25秒停顿且最多36字。"
             '返回 JSON {"items":[{"index":0,"end_index":1,"text":"…"}]}。'
         )
@@ -1177,26 +1194,39 @@ def narrate_events(cues, config, rate, progress, *, force=False, resume=None, sa
         messages = [{"role":"system","content":prompt},{"role":"user","content":
                      json.dumps(dict(outline=outline, previous=history, observations=records,
                                      following=[c.text for c in cues[stop:stop+2]]),ensure_ascii=False)}]
+        fallback = None
         for attempt in range(2):
             reply = api_chat_completion(config,messages,json_output=True,timeout=180,caption_progress=progress,adaptive=True)
             try:
-                spans = caption_spans(reply,0,len(batch))
-                edited = []
-                for first,(last,text) in spans.items():
-                    left,right=batch[first].start,batch[last].end
-                    if text and (len(text)>caption_limits([left,right],rate)[0] or any(
-                            batch[k].start-batch[k-1].end>1 for k in range(first+1,last+1))):
-                        raise ValueError("句子超过朗读预算或跨过了空档，请拆分或压缩。")
-                    if text:
-                        edited.append(Cue(left,right,text))
+                spans = caption_spans(reply, 0, len(batch))
+                edited, issues = [], []
+                for first, (last, text) in spans.items():
+                    left, right = batch[first].start, batch[last].end
+                    if any(batch[k].start - batch[k-1].end > 1 for k in range(first+1, last+1)):
+                        issues.append(f"索引 {first}–{last} 跨过空档，请拆开")
+                        edited.extend(batch[first:last+1])
+                        continue
+                    if not text:
+                        continue
+                    limit = caption_limits([left, right], rate)[0]
+                    original = batch[first].text if first == last else ""
+                    line = fit_caption(limit, text, original) if len(text) > limit else text
+                    if len(line) > limit:
+                        issues.append(f"索引 {first}–{last} 最多 {limit} 字")
+                    edited.append(Cue(left, right, line))
                 if not edited:
                     raise ValueError("请保留可见的主要动作。")
-                result.extend(edited)
-                break
-            except (RuntimeError,ValueError) as exc:
-                if attempt:
-                    raise RuntimeError(f"连贯旁白校对失败：{exc}") from exc
-                messages.extend([{"role":"assistant","content":reply},{"role":"user","content":str(exc)}])
+                if fallback is None or len(issues) <= fallback[0]:
+                    fallback = (len(issues), edited)
+                if not issues:
+                    break
+                feedback = "；".join(issues) + "。仅修改上述问题，可合并连续动作。返回完整 items。"
+            except (RuntimeError, ValueError) as exc:
+                feedback = str(exc)
+            if not attempt:
+                messages.extend([{"role":"assistant","content":reply},{"role":"user","content":feedback}])
+        # Never discard a whole batch because one line still needs editing.
+        result.extend(fallback[1] if fallback else batch)
         if save:
             save(stop, result)
 
@@ -1336,14 +1366,13 @@ def frame_observations(video, config, rate, progress, offset, duration, context)
                      "每条 text 含标点不得超过 limit，不得添加说明。返回 JSON 对象 items，每项含原 index 和 text。"},
                     {"role": "user", "content": json.dumps(group, ensure_ascii=False)},
                 ], json_output=True, timeout=180, caption_progress=progress, adaptive=True)
-                for index, text in validate_caption_batch(revised, {r["index"] for r in group}).items():
-                    if not text or len(text) > span_limits[index]:
-                        # Fall back only to a complete clause, never cut a word in half.
-                        first_clause = re.split(r"[，,。！？!?；;]", texts[index], maxsplit=1)[0].strip()
-                        if not first_clause or len(first_clause) > span_limits[index]:
-                            raise RuntimeError(f"第 {index+1} 段限 {span_limits[index]} 字，模型未能给出合适的短句，请重试。")
-                        text = first_clause
-                    texts[index] = text
+                try:
+                    short = validate_caption_batch(revised, {r["index"] for r in group})
+                except (RuntimeError, ValueError):
+                    # Keep the original observations for the continuity pass.
+                    return
+                for index, text in short.items():
+                    texts[index] = fit_caption(span_limits[index], text, texts[index])
 
             if overlong:
                 process_ranges(len(overlong), len(overlong), shorten, progress)

@@ -6,6 +6,10 @@
 
 从 [GitHub Releases](https://github.com/bikini-patrick/OffVox/releases/latest) 下载 Windows x64 压缩包，全部解压后双击 `OffVox.exe`，请将同目录的 `_internal` 运行文件夹与程序放在一起。运行需要 Microsoft Edge WebView2 Runtime，云端功能需在本机配置相应服务。
 
+GitHub 的 Windows x64 完整包已包含离线模型，只需下载一个 ZIP。v1.3.0 新增小说配音，支持导入文本、分章试听和导出音频。
+
+从 v1.3.0 起，软件通过 [Gitee 发行版](https://gitee.com/happy0314/OffVox/releases) 检查更新。点击左上角版本号可以手动检查或关闭自动检查。更新前会校验 Ed25519 签名和两个附件的 SHA-256。早期版本需先手动安装一次。
+
 ## 从源码启动
 
 需要 Windows、Python 3.12 和 Microsoft Edge WebView2 Runtime。在项目根目录打开 PowerShell，运行以下命令。
@@ -79,3 +83,5 @@ python -m unittest discover -s tests -q
 你可以使用、修改和商用画外声。分发客户端或其修改版时，须让接收者能够取得该版本中受 MPL 保护的文件源码（含修改），并告知获取方式。独立新增且不含受保护代码的文件可以采用其他许可证。
 
 第三方组件的来源及许可见 [第三方组件声明](THIRD_PARTY_NOTICES.md) 和 [随附许可证](packaging/licenses/)。
+
+普通本地打包无需私钥。官方维护者使用额外的 -SignRelease 参数生成签名清单。仓库只包含验证公钥，签名私钥由发布者在仓库外单独保管。

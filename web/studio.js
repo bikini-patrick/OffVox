@@ -4,14 +4,13 @@ const player = $("player"), narration = new Audio(), music = new Audio(), auditi
 const template = $("mediaTemplate").content.firstElementChild.cloneNode(true);
 const roles = ["自然","激动","温柔","严肃"];
 const entries = new Map(), pending = new Map(), savedKeys = new Set();
-const engine = $("tabPanel-engine");
-const [visionSelect,ttsSelect] = engine.querySelectorAll("select");
-const [modelField,visionKey,ttsKey] = engine.querySelectorAll("input");
+const visionSelect=$("visionProvider"),ttsSelect=$("ttsProvider"),modelPreset=$("visionPreset");
+const modelField=$("visionModel"),visionKey=$("clearVisionKeyField"),ttsKey=$("ttsKeyBox").querySelector("input");
 const [separation,generate,muteSource] = $("tabPanel-voice").querySelectorAll('[type=checkbox]');
 const [fontSize,noteSize,burn,backdrop] = $("tabPanel-subtitle").querySelectorAll("input");
 const [resolution,container] = $("exportModal").querySelectorAll("select");
 const endpoint=modelField.cloneNode();
-endpoint.placeholder="API 地址"; endpoint.value=""; endpoint.setAttribute("aria-label","API 地址");
+endpoint.hidden=false;endpoint.removeAttribute("aria-describedby");endpoint.placeholder="API 地址"; endpoint.value=""; endpoint.setAttribute("aria-label","API 地址");
 endpoint.id="visionEndpoint";
 const addressField=document.createElement("div");
 addressField.className="audit-field";
@@ -70,15 +69,84 @@ function updateServiceStatus(){
 function invalidateService(){
     serviceRevision++;visionResult="";chatConnected=false;updateServiceStatus();
 }
-function providerChanged(){
-    const v=config.vision[visionSelect.value]; const pref=config.visionPreferences?.[visionSelect.value];
-    modelField.value=pref?.model||v.model;endpoint.value=pref?.base_url||v.base_url;
-    visionKey.disabled=visionSelect.value==="本地离线";
-    renderKey(visionSelect,visionKey);invalidateService();
+// Only list models compatible with the current non-streaming chat adapter.
+// Keep the original input as the single model ID used by settings and chat.
+const directVideoModel=()=>visionSelect.value==="Qwen API"&&/^qwen(?:[234](?:[.]\d+)?-vl|3[.][5678]|4-max|-vl)/i.test(modelField.value.trim());
+const visionModels={
+    "Qwen API":["qwen3.8-flash","qwen3.7-plus","qwen3.8-max","qwen4-max","qwen3-vl-flash","qwen3-vl-plus"],
+    "DeepSeek API":["deepseek-flash"],
+    "OpenAI API":["gpt-5.4-mini","gpt-5.4","gpt-4.1-mini"],
+    "Gemini API":["gemini-3.8-flash","gemini-3.6-flash","gemini-3.5-flash-lite"],
+    "本地视觉模型":["qwen2.5vl","qwen3-vl"]
+};
+const manualModels=new Map();
+function modelIssue(visual=true){
+    const provider=visionSelect.value,id=modelField.value.trim().toLowerCase();
+    if(provider==="本地离线")return "请先选择视觉模型服务。";
+    if(!id)return "请选择模型或手动输入模型名称。";
+    if(/(?:^|[-_.])realtime(?:[-_.]|$)|^gemini-.*-live(?:-|$)/.test(id))
+        return "实时模型不支持当前接口，请选择列表中的非实时模型。";
+    if(/^(?:qwen3(?:\.5)?-omni-(?:plus|flash))(?:-|$)/.test(id))
+        return "该 Omni 模型要求流式输出，请选择列表中的视觉模型。";
+    if(/(?:^|[-_.])(?:tts|asr|embedding|embeddings|transcribe|whisper|rerank)(?:[-_.]|$)/.test(id)||/^(gpt-image-|dall-e-|gemini-.*-image(?:-|$))/.test(id))
+        return "这是语音、向量或图像生成模型，请选择可看图并返回文字的模型。";
+    const owner=Object.keys(visionModels).find(name=>visionModels[name].includes(id));
+    if(owner && owner!==provider && provider!=="本地视觉模型"){
+        try{
+            const host=new URL(endpoint.value.trim()).hostname;
+            if(["api.openai.com","api.deepseek.com","generativelanguage.googleapis.com","dashscope.aliyuncs.com"].includes(host)||host.endsWith(".maas.aliyuncs.com"))
+                return "该预设属于 "+owner+"，请核对推理服务和模型名称。";
+        }catch{/* The API adapter validates the endpoint when testing. */}
+    }
+    if(!visual)return "";
+    if(id==="deepseek-v4-pro"||/^(gpt-3\.5-turbo|gpt-4-turbo-preview|gpt-4|o3-mini|o1-mini)$/.test(id))
+        return "该模型不支持图片输入，请改选视觉模型。";
+    return "";
+}
+function updateModelHint(){
+    const provider=visionSelect.value,offline=provider==="本地离线",hint=$("visionHint");
+    const issue=offline?"":modelIssue();
+    const custom=modelPreset.value==="custom";
+    const video=directVideoModel();
+    const mode=video?"自动模式优先发送无声视频片段":"自动模式发送拼图或高清关键帧";
+    hint.textContent=issue||(offline?"离线模式不调用视觉模型。":mode+"。"+(custom?"自定义模型请先测试视觉能力。":provider==="本地视觉模型"?"请确认本机已安装该模型。":""));
+    hint.classList.toggle("invalid",!!issue);
+    modelField.setAttribute("aria-invalid",String(!!issue));
+}
+function loadModelChoices(provider,model){
+    const choices=visionModels[provider]||[],offline=provider==="本地离线";
+    modelPreset.replaceChildren();
+    if(offline)modelPreset.add(new Option("无需模型",""));
+    else{
+        for(const id of choices)modelPreset.add(new Option(id,id));
+        modelPreset.add(new Option("手动输入模型名称…","custom"));
+    }
+    modelPreset.disabled=offline;
+    modelField.value=offline?"":model.trim();
+    modelPreset.value=offline?"":choices.includes(modelField.value)?modelField.value:"custom";
+    modelField.hidden=modelPreset.value!=="custom";
+    if(!modelField.hidden)manualModels.set(provider,modelField.value);
+    updateModelHint();
+}
+modelPreset.onchange=()=>{
+    const manual=modelPreset.value==="custom";
+    modelField.hidden=!manual;
+    modelField.value=manual?(manualModels.get(visionSelect.value)||""):modelPreset.value;
+    modelField.dispatchEvent(new Event("input"));
+    if(modelField.value)modelField.dispatchEvent(new Event("change"));
+    if(manual){modelField.focus();modelField.select()}
+};
+function providerChanged(ai){
+    const provider=visionSelect.value,v=config.vision[provider],pref=config.visionPreferences?.[provider];
+    endpoint.value=ai?.base_url||pref?.base_url||v.base_url;
+    loadModelChoices(provider,ai?.model||pref?.model||visionModels[provider]?.[0]||v.model);
+    visionKey.disabled=provider==="本地离线";
+    renderKey(visionSelect,visionKey);invalidateService();clearFeedback("test");
 }
 let preferenceWrite=Promise.resolve();
 function rememberVision(){
     const ai=settings().ai;
+    if(!ai.model&&ai.provider!=="本地离线")return;
     config.visionPreferences[ai.provider]={model:ai.model,base_url:ai.base_url};
     defaultSettings.ai={...ai};
     preferenceWrite=preferenceWrite.then(()=>api().save_vision_preference(ai.provider,ai.model,ai.base_url))
@@ -118,15 +186,15 @@ function normalize(rows){
 }
 function serialize(rows=subtitles){
     return rows.map(s=>({start:s.start,end:s.end,text:s.text,translation:s.en||"",spoken:s.spoken||"",
-        role:roles[s.roleIdx||0],voice:s.voice||"",voice_provider:s.voice_provider||"",note:s.note||""}));
+        role:roles[s.roleIdx||0],voice:s.voice||"",voice_provider:s.voice_provider||"",note:s.note||"",autoEnd:s.autoEnd??null}));
 }
 function settings(){
     const val=(id,unit)=>{const n=Number($(id).value);return (n>=0?"+":"")+n+unit};
-    return {ai:{provider:visionSelect.value,model:modelField.value,base_url:endpoint.value},
+    return {ai:{provider:visionSelect.value,model:modelField.value.trim(),base_url:endpoint.value.trim()},
         tts:{provider:ttsSelect.value,voice:$("voiceSelect").value,rate:val("rateSlider","%"),volume:val("volSlider","%"),pitch:val("pitchSlider","Hz")},
         audio:{generate_voiceover:generate.checked,mute_original:muteSource.checked,background_volume:musicVolume},
         subtitles:{burn:burn.checked,size:+fontSize.value,annotation_size:+noteSize.value,position},
-        studio:{pronunciations:{...pronunciations},resolution:resolution.value,container:container.value,natural,duck,backdrop:backdrop.checked,snap:snapEnabled,zoom:zoomLevel}};
+        studio:{narration:{...narrationPrefs},pronunciations:{...pronunciations},resolution:resolution.value,container:container.value,natural,duck,backdrop:backdrop.checked,snap:snapEnabled,zoom:zoomLevel}};
 }
 function restoreVoice(tts){
     const provider=tts.provider==="本地 TTS（OpenAI 兼容）"?config.localTts:tts.provider;
@@ -140,7 +208,8 @@ function restoreVoice(tts){
 function restoreOptions(doc){
     const {ai={},tts={},audio={},studio={},subtitles:style={}}=doc;
     visionSelect.value=Object.hasOwn(config.vision,ai.provider)?ai.provider:defaultSettings.ai.provider;
-    providerChanged();modelField.value=ai.model||modelField.value;endpoint.value=ai.base_url||endpoint.value;invalidateService();
+    providerChanged(ai);
+    narrationPrefs={...narrationDefaults,...studio.narration};
     pronunciations={...(studio.pronunciations||{})};
     restoreVoice(tts);
     generate.checked=audio.generate_voiceover??true;muteSource.checked=audio.mute_original??false;musicVolume=audio.background_volume??.2;
@@ -193,7 +262,7 @@ async function removeMedia(item){
 function activate(item){
     if(item && item===activeMedia)return;
     clearChatSession();
-    for(const kind of ["captions","polish","translate","track","preview","strip","separate","proxy","music_proxy","export"])clearFeedback(kind);
+    for(const kind of ["captions","captionReview","polish","translate","track","preview","strip","separate","proxy","music_proxy","export"])clearFeedback(kind);
     if(activeMedia){
         Object.assign(activeMedia,{cues:subtitles,track,undoStack,redoStack,tts:settings().tts,natural});
     }
@@ -261,6 +330,7 @@ async function openProject(draft){
 // Feedback stays in the layout so it never covers transport or synthesis controls.
 const feedbackSlots = new Map();
 function slotFor(kind){
+    if(kind==="novel" && document.querySelector(".novel-editor"))return document.querySelector(".novel-editor .inline-feedback");
     if(kind.startsWith("erase_"))return document.querySelector(".erase-dialog .inline-feedback")||$("scriptFeedback");
     if(kind==="clone")return $("cloneFeedback");
     const locations={
@@ -357,6 +427,7 @@ window.studioEvent=e=>{
     if(e.kind==="drop"&&e.status==="error"){showToast(e.message,"warn","import",importVideos);return}
     const ctx=pending.get(e.job);if(!ctx)return;
     if(e.status==="progress"){
+        if(ctx.kind==="novel" && $("novelStatus"))$("novelStatus").textContent=e.message+" · "+Math.round(e.percent||0)+"%";
         if(e.message)ctx.statusText=e.message;
         if(e.percent!=null)ctx.percent=e.percent;
         taskStatus();
@@ -378,7 +449,7 @@ window.studioEvent=e=>{
         if(entries.get(item.id)!==item || (item.editVersion||0)!==ctx.editVersion)return;
         if(item!==activeMedia){
             if(e.status==="done"){
-                if(ctx.kind==="track")item.track=e.result;
+                if(ctx.kind==="track"){applyMeasuredTiming(item.cues,e.result);item.track=e.result}
                 else if(ctx.kind==="retake")item.track=null;
                 else{
                     item.undoStack=[...(item.undoStack||[]),JSON.stringify(item.cues)].slice(-25);
@@ -413,9 +484,16 @@ async function importSubs(){
     if(rows){saveHistory();subtitles=normalize(rows);refreshCues()}
 }
 async function exportSRT(){const path=await api().subtitles("export",serialize());if(path)showToast("字幕已保存："+path,"success")}
-const taskLabels={erase_preview:"预览字幕擦除效果",erase_video:"擦除画面字幕",retake:"重配本句",test:"测试视觉服务",voices:"刷新在线音色",captions:"分析视频画面",polish:"润色脚本",translate:"翻译脚本",preview:"生成试听",track:"合成全片配音",export:"导出视频",separate:"提取原片伴奏",clone:"克隆音色",proxy:"转换预览格式",music_proxy:"转换配乐预览格式",strip:"移除内封字幕"};
+const taskLabels={novel:"小说配音",erase_preview:"预览字幕擦除效果",erase_video:"擦除画面字幕",retake:"重配本句",test:"测试视觉服务",voices:"刷新在线音色",captions:"分析视频画面",polish:"润色脚本",translate:"翻译脚本",preview:"生成试听",track:"合成全片配音",export:"导出视频",separate:"提取原片伴奏",clone:"克隆音色",proxy:"转换预览格式",music_proxy:"转换配乐预览格式",strip:"移除内封字幕"};
 async function runAction(kind,extra={}){
-    if(kind==="test"&&visionSelect.value==="本地离线")return showToast("请先选择视觉模型服务","info","test");
+    if(["test","captions","polish","translate"].includes(kind)){
+        const issue=modelIssue(kind==="test"||kind==="captions");
+        if(issue){
+            switchInspectorTab("engine");
+            (modelPreset.disabled?visionSelect:modelField.hidden?modelPreset:modelField).focus();
+            return showToast(issue,"warn","test");
+        }
+    }
     if(!activeMedia&&!["test","voices","clone","preview"].includes(kind))return showToast("请先导入视频","warn",kind);
     if(Array.from(pending.values()).some(x=>x.kind===kind))return showToast("该任务正在执行");
     if((["track","translate","polish"].includes(kind)||(kind==="export"&&generate.checked&&!bgm&&!activeMedia?.separated&&!activeMedia?.erasure))&&!subtitles.length)return showToast("请先添加脚本","warn",kind);
@@ -441,6 +519,8 @@ async function runAction(kind,extra={}){
         if(["translate","polish","captions"].includes(kind)){
             saveHistory();subtitles=normalize(result);refreshCues();
             const review=kind==="captions"?result.flatMap((row,i)=>row.reviewLimit==null?[]:[i+1]):[];
+            const warning=kind==="captions"&&result[0]?.captionWarning;
+            if(warning)showToast(warning,"warn","captionReview");
             if(review.length){
                 const ids=review.slice(0,5).join("、")+(review.length>5?" 等":"");
                 showToast("已生成 "+result.length+" 条字幕，第 "+ids+" 条可能读得过快，请在配音前精简。","warn",kind);
@@ -450,11 +530,14 @@ async function runAction(kind,extra={}){
             if(kind==="retake"){player.pause();changed();seekTime(extra.cueStart||0)}
             audition.src=result.url;audition.play();scheduleCuePlan(true);
         }
-        if(kind==="track"){activeMedia.track=track=result;narration.src=result.url;drawPeaks();syncSound();scheduleCuePlan(true);
+        if(kind==="track"){applyMeasuredTiming(subtitles,result);activeMedia.track=track=result;narration.src=result.url;drawPeaks();syncSound();scheduleCuePlan(true);
             if(extra.reviewStart!==undefined){
                 if(!isAiAudioMode)toggleAudioCompare();
                 seekTime(Math.max(0,extra.reviewStart-1));player.play().catch(()=>{});
-            }showToast("配音已就绪，可播放试听","success","track")}
+            }
+            const fast=result.fast||[],adjusted=result.adjusted?.length||0;
+            const message=adjusted?"已按实测时长延长 "+adjusted+" 条字幕":"配音已就绪，可播放试听";
+            showToast(message+(fast.length?"。第 "+fast.slice(0,5).join("、")+(fast.length>5?" 等":"")+" 条仍偏快，建议精简。":""),fast.length?"warn":"success","track")}
         if(kind==="test"&&serviceAtStart===serviceRevision){
             visionResult="视觉已验证";updateServiceStatus();showToast(result,"success","test");
         }
@@ -482,7 +565,66 @@ async function runAction(kind,extra={}){
         if(kind==="separate")separation.checked=!!activeMedia?.separated;
     },retry);
 }
-async function aiGenerateSubtitles(){if(!subtitles.length||await studioConfirm({title:"重新生成字幕？",desc:"新字幕将替换当前视频的字幕。",okText:"重新生成",danger:true}))runAction("captions")}
+function applyMeasuredTiming(rows,result){
+    if(!result.adjusted?.length)return;
+    for(const [i,end] of result.adjusted){
+        if(rows[i]?.autoEnd!=null)rows[i].end=end;
+    }
+    if(rows===subtitles)refreshCues();
+    markDirty();
+}
+const narrationDefaults={style:"智能匹配",density:"自然",mode:"自动",custom:""};
+let narrationPrefs={...narrationDefaults};
+function aiGenerateSubtitles(){
+    if(!activeMedia)return showToast("请先导入视频","warn");
+    if(captionTask())return showToast("已有视频正在解析");
+    if(modelIssue())return runAction("captions");
+    const owner=activeMedia;
+    const {d,body,button}=panel(subtitles.length?"重新生成内容字幕":"AI 生成内容字幕","sparkles");
+    d.classList.add("narration-dialog");
+    const styles=["智能匹配","纪录片解说","旅行风景","软件操作教程","产品介绍","科普解说","短视频口播","第一人称讲述","自定义提示词"];
+    body.innerHTML='<div class="narr-source"><span></span><small></small></div>'+
+        '<label class="audit-field">旁白风格<select id="narrStyle"></select></label>'+
+        '<label class="audit-field" id="narrPromptBox" hidden>自定义提示词<textarea id="narrPrompt" rows="4" maxlength="800" placeholder="例如：像带朋友参观一样解说，语气轻松，重点说明操作步骤。"></textarea></label>'+
+        '<fieldset><legend>旁白密度</legend><div class="narr-density"></div><small id="narrDensityHelp"></small></fieldset>'+
+        '<label class="audit-field">画面分析方式<select id="narrMode"><option value="自动">自动选择</option><option>高清关键帧</option><option>时间码拼图</option></select></label>'+
+        '<small id="narrModeHelp"></small><div class="narr-confirm"></div>';
+    body.querySelector(".narr-source span").textContent=owner.name;
+    body.querySelector(".narr-source small").textContent=modelField.value;
+    const style=$("narrStyle"),prompt=$("narrPrompt"),mode=$("narrMode");
+    for(const name of styles)style.add(new Option(name,name));
+    style.value=styles.includes(narrationPrefs.style)?narrationPrefs.style:styles[0];
+    prompt.value=narrationPrefs.custom||"";
+    mode.value=narrationPrefs.mode;if(!mode.value)mode.value="自动";
+    const densities={"精简":"只讲关键变化，给画面留出更多空白。","自然":"按事件连贯讲述，在段落间适当停顿。","详细":"保留更多操作和细节，仍按朗读时长控制字数。"};
+    for(const name of Object.keys(densities)){
+        const label=document.createElement("label"),input=document.createElement("input");
+        input.type="radio";input.name="narrDensity";input.value=name;
+        input.checked=name===(Object.hasOwn(densities,narrationPrefs.density)?narrationPrefs.density:"自然");
+        label.append(input,document.createTextNode(name));body.querySelector(".narr-density").append(label);
+    }
+    const density=()=>body.querySelector('input[name="narrDensity"]:checked').value;
+    function explain(){
+        $("narrPromptBox").hidden=style.value!=="自定义提示词";
+        $("narrDensityHelp").textContent=densities[density()];
+        const video=directVideoModel();
+        $("narrModeHelp").textContent=mode.value==="时间码拼图"?"每张拼图最多 9 帧，适合风景或连续动作。小字较多时建议改用高清关键帧。":
+            mode.value==="高清关键帧"?"逐张保留细节，分批发送，适合录屏、网页或有文字的画面。":
+            video?"分段发送压缩后的无声视频，极短片段使用关键帧。":"根据题材和画面选择拼图或高清关键帧，教程优先保留文字细节。";
+    }
+    body.onchange=explain;explain();
+    body.querySelector(".narr-confirm").textContent=subtitles.length?"生成成功后替换当前字幕，可撤销。":"先记录画面，再统稿并校准时间轴。";
+    button("取消",()=>d.close());
+    button("开始生成",()=>{
+        if(owner!==activeMedia){d.close();return}
+        const custom=style.value==="自定义提示词"?prompt.value.trim():"";
+        if(style.value==="自定义提示词"&&!custom){prompt.focus();prompt.setCustomValidity("请填写旁白要求");prompt.reportValidity();return}
+        narrationPrefs={style:style.value,density:density(),mode:mode.value,custom};
+        d.close();clearFeedback("captionReview");
+        runAction("captions",{narration:{...narrationPrefs}});
+    });
+    prompt.oninput=()=>prompt.setCustomValidity("");
+}
 function aiTranslateSubtitles(){runAction("translate")}
 function aiPolishSubtitles(){runAction("polish")}
 function previewVoiceSound(id){
@@ -883,7 +1025,7 @@ function editCue(id){
     select.prepend(new Option("跟随全局音色",""));select.value=s.voice||"";
     const label=document.createElement("label");label.className="audit-field";label.textContent="单句专属音色";label.append(select);body.append(label);
     button("保存",()=>{if(!(+start.value>=0&&+end.value>+start.value&&+end.value<=TOTAL_DURATION+.1))return showToast("请检查时间范围","warn");
-        saveHistory();Object.assign(s,{start:+start.value,end:+end.value,spoken:spoken.value===s.text?"":spoken.value,note:note.value,en:translation.value,voice:select.value,voice_provider:ttsSelect.value});subtitles.sort((a,b)=>a.start-b.start);refreshCues();d.close()});
+        saveHistory();if(s.start!==+start.value||s.end!==+end.value)s.autoEnd=null;Object.assign(s,{start:+start.value,end:+end.value,spoken:spoken.value===s.text?"":spoken.value,note:note.value,en:translation.value,voice:select.value,voice_provider:ttsSelect.value});subtitles.sort((a,b)=>a.start-b.start);refreshCues();d.close()});
     button("取消",()=>d.close());
 }
 function openEraseDialog(){
@@ -1026,7 +1168,11 @@ function bindControlSettings(){
         if(![generate,muteSource,separation].includes(el))changed();else syncSound();
     }));
     for(const el of [modelField,endpoint]){
-        el.addEventListener("input",invalidateService);el.addEventListener("change",rememberVision);
+        el.addEventListener("input",()=>{
+            if(el===modelField&&!modelField.hidden)manualModels.set(visionSelect.value,modelField.value.trim());
+            updateModelHint();clearFeedback("test");invalidateService();
+        });
+        el.addEventListener("change",rememberVision);
     }
 }
 async function initializeWorkspace(){
@@ -1089,6 +1235,7 @@ window.addEventListener("pywebviewready",async()=>{
         $("startupStatus").hidden=true;
         document.body.removeAttribute("aria-busy");
         projectControls.forEach(el=>el.inert=false);
+        startUpdates().catch(()=>{});
     } catch(error) {
         $("startupStatus").textContent="工作区加载失败";
         $("startupStatus").title=error.message||String(error);
@@ -1195,3 +1342,137 @@ window.setMaximizeButton = maximized => {
     button.replaceChildren(icon);
     lucide.createIcons();
 };
+
+let novelDraft="",novelChapter=0;
+function openNovel(){
+    player.pause();
+    const {d,body,button}=panel("小说配音","book-open");
+    d.classList.add("novel-editor");
+    body.innerHTML='<div class="novel-line"><button type="button">导入 TXT</button><select aria-label="朗读范围"></select></div><textarea aria-label="小说正文" placeholder="粘贴小说正文，或导入 TXT 文件。自动识别独立成行的章节标题。"></textarea><div class="novel-line"><select aria-label="朗读音色"></select><small></small></div><small>沿用配音面板的语速、音量和音调。在线服务会接收所选正文，请使用有权配音的文本。草稿仅在本次运行中保留。</small><audio hidden controls></audio><output id="novelStatus"></output><div class="inline-feedback"></div>';
+    const [range,voice]=body.querySelectorAll("select"),input=body.querySelector("textarea"),load=body.querySelector("button"),audio=body.querySelector("audio"),status=body.querySelector("output");
+    const tts=settings().tts;
+    opts(voice,config.voices[tts.provider]);voice.value=tts.voice;
+    body.querySelector("small").textContent=tts.provider+" · "+tts.rate;
+    input.value=novelDraft;
+    let starts=[],token,timer;
+    function parse(){
+        clearTimeout(timer);
+        range.replaceChildren(new Option("全文","0"));starts=[0];
+        for(const match of input.value.matchAll(/^[ \t]*(?:第[零〇一二三四五六七八九十百千万两\d]+[章回节卷部集]|chapter\s+\d+\b|序章|尾声|番外)[^\n]{0,65}$/gim)){
+            range.add(new Option(match[0].trim(),String(starts.length)));starts.push(match.index);
+        }
+        range.selectedIndex=novelChapter<starts.length?novelChapter:0;
+        count();
+    }
+    function selected(){const i=range.selectedIndex;return i>0?input.value.slice(starts[i],starts[i+1]):input.value}
+    function count(){novelChapter=range.selectedIndex;status.textContent=selected().trim().length+" 字 · 试听前 120 字"}
+    range.onchange=count;parse();
+    input.oninput=()=>{novelChapter=0;clearTimeout(timer);timer=setTimeout(parse,250)};
+    load.onclick=async()=>{
+        if(input.value.trim()&&!await studioConfirm({title:"替换正文？",desc:"导入文件将替换当前小说草稿。",okText:"继续导入"}))return;
+        try{const file=await api().novel_text();if(file){input.value=file.text;novelChapter=0;parse()}}catch(err){status.textContent=err.message}
+    };
+    const close=d.querySelector("header button"),preview=button("试听",()=>start(true)),save=button("导出 MP3",()=>start(false)),stop=button("取消",()=>api().cancel_job(token));
+    stop.hidden=true;
+    function busy(on){for(const el of [input,load,range,voice,close,preview,save])el.disabled=on;stop.hidden=!on}
+    function start(short){
+        parse();const text=selected().trim();
+        if(!text){input.focus();status.textContent="请先输入正文";return}
+        audio.pause();audio.hidden=true;busy(true);status.textContent="准备合成…";
+        job("novel",id=>{token=id;return api().novel_audio(id,short?text.slice(0,120):text,{...tts,voice:voice.value},short)},result=>{
+            if(short){audio.src=result;audio.hidden=false;audio.play().catch(()=>{});status.textContent="试听已就绪"}
+            else status.textContent="已保存至 "+result;
+        },false,()=>{busy(false);token=null;count()});
+    }
+    d.oncancel=e=>{if(input.disabled)e.preventDefault()};
+    d.onclose=()=>{audio.pause();clearTimeout(timer);novelDraft=input.value};
+}
+
+async function startUpdates(){
+    const prefs=await api().update_ready(),badge=$("versionCheck");
+    badge.textContent="v"+prefs.version;
+    if(prefs.novel&&!novelDraft)novelDraft=prefs.novel;
+    if(prefs.failed)showToast("更新失败，已恢复旧版本","warn","update",()=>check(true));
+    let checking=false,showing=false,retryTimer,waiting;
+    const idle=()=>!exitTasks().length&&!document.querySelector("dialog[open]")&&!draftInFlight;
+    const persist=()=>api().update_preferences(prefs.auto,prefs.skip);
+    const mb=n=>(n/1048576).toFixed(1)+" MB";
+    async function check(manual=false,attempt=0){
+        if(checking||showing||(!manual&&!prefs.auto))return;
+        clearTimeout(retryTimer);
+        clearTimeout(waiting);
+        checking=true;
+        badge.textContent="检查中…";
+        let data;
+        try{data=await api().update_check()}catch{data={error:"检查失败，请稍后重试"}}
+        checking=false;
+        badge.textContent="v"+prefs.version;
+        if(data.error&&attempt<3&&prefs.auto)retryTimer=setTimeout(()=>check(false,attempt+1),60000);
+        if(manual)display(data);
+        else if(data.version&&data.version!==prefs.skip){
+            const remind=()=>{
+                if(!prefs.auto||prefs.skip===data.version)return;
+                if(idle())display(data);
+                else waiting=setTimeout(remind,1500);
+            };
+            remind();
+        }
+    }
+    function display(data){
+        showing=true;
+        const {d,body,button}=panel(data.version?"发现新版本":"软件更新","refresh-cw");
+        const msg=document.createElement("p"),label=document.createElement("label"),box=document.createElement("input");
+        msg.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh;overflow:auto;line-height:1.75";
+        msg.textContent="当前版本 v"+prefs.version+"\n"+(data.error||(data.version?
+            "最新版本 v"+data.version+" · "+mb(data.size)+"\n\n"+data.notes+"\n\n更新完成后将自动重启。":"已是最新版本"));
+        box.type="checkbox";box.checked=prefs.auto;
+        box.onchange=async()=>{prefs.auto=box.checked;await persist()};
+        label.append(box," 自动检查更新");body.append(msg,label);
+        d.onclose=()=>{showing=false};
+        if(!data.version){
+            button(data.error?"重试":"完成",()=>{d.close();if(data.error){showing=false;check(true)}});
+            return;
+        }
+        const later=button("稍后提醒",()=>d.close()),skip=button("跳过此版本",async()=>{
+            prefs.skip=data.version;await persist();d.close()
+        });
+        later.className=skip.className="";
+        const install=button("立即更新",async()=>{
+            if(exitTasks().length){msg.textContent="请等待当前任务完成后再更新";return}
+            if(dirty&&!await saveProject(false)){msg.textContent="请先保存项目再更新";return}
+            if(novelDraft)await api().update_novel_draft(novelDraft);
+            let cancelled=false;
+            const cancel=()=>{cancelled=true;api().update_cancel();msg.textContent="正在取消…"};
+            d.oncancel=e=>{e.preventDefault();cancel()};
+            const close=d.querySelector("header button");
+            close.onclick=cancel;later.onclick=cancel;later.textContent="取消下载";
+            skip.hidden=true;install.disabled=true;msg.textContent="准备下载…";
+            const bar=document.createElement("progress");bar.max=data.size;bar.style.width="100%";body.prepend(bar);
+            let timer=setInterval(async()=>{
+                const [n,s]=await api().update_progress();
+                if(cancelled||!timer)return;
+                bar.value=n;msg.textContent=n===data.size?"正在验证更新包…":
+                    Math.floor(100*n/data.size)+"% · "+mb(s)+"/s · 剩余 "+mb(data.size-n);
+            },500);
+            try{
+                const error=await api().update_download();
+                clearInterval(timer);timer=null;
+                if(cancelled){d.close();return}
+                if(error){msg.textContent=error;return}
+                msg.textContent="校验通过，正在等待空闲并重启…";
+                while(!cancelled&&(exitTasks().length||draftInFlight))await new Promise(r=>setTimeout(r,500));
+                if(cancelled){d.close();return}
+                if(dirty&&!await saveProject(false)){msg.textContent="请先保存项目";return}
+                if(!await api().update_install())msg.textContent="请结束录音或后台任务后重试";
+            }catch{msg.textContent="无法安装更新，请检查写入权限后重试"}
+            finally{
+                clearInterval(timer);timer=null;bar.remove();d.oncancel=null;
+                close.onclick=later.onclick=()=>d.close();later.textContent="稍后提醒";
+                install.disabled=false;install.textContent="重试";
+            }
+        });
+    }
+    badge.onclick=()=>check(true);
+    setTimeout(()=>check(),5000);
+    setInterval(()=>check(),21600000);
+}

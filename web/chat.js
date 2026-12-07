@@ -275,6 +275,8 @@ async function sendChat(){
     const question=chatInput.value.trim();
     if(chatBusy||!question)return;
     if(visionSelect.value==="本地离线"){$("chatStatus").textContent="请先在「AI 引擎」中配置推理模型。";return}
+    const issue=modelIssue(false);
+    if(issue){$("chatStatus").textContent=issue;return}
     const version=chatVersion, serviceAtStart=serviceRevision, ai=settings().ai;
     const {script,count}=$("chatScript").getAttribute("aria-pressed")==="true"?chatContext():{script:"",count:0};
     chatBusy=true;

@@ -59,8 +59,11 @@ def cues_from(rows):
     return cues
 
 
-class Api:
+from offvox_update import UpdateBridge
+
+class Api(UpdateBridge):
     def __init__(self, server, temp):
+        super().__init__()
         self._server, self._temp = server, Path(temp)
         self._media, self._jobs = {}, {}
         self._caption_controls = {}
@@ -545,6 +548,76 @@ class Api:
     def _target(self,suffix):
         return self._temp/(uuid.uuid4().hex+suffix)
 
+    def novel_text(self):
+        paths = self._dialog(webview.FileDialog.OPEN, ("小说文本 (*.txt)",))
+        if not paths:
+            return None
+        path = paths[0]
+        if path.suffix.lower() != ".txt" or path.stat().st_size > 12*1024*1024:
+            raise ValueError("请选择不超过 12 MB 的 TXT 文件。")
+        raw = path.read_bytes()
+        for encoding in ("utf-8-sig","gb18030") if not raw.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-16",):
+            try:
+                return dict(name=path.stem, text=raw.decode(encoding))
+            except UnicodeError:
+                continue
+        raise ValueError("无法识别文本编码，请另存为 UTF-8。")
+
+    def novel_audio(self, token, text, tts, preview):
+        text = text.strip()
+        if not text:
+            raise ValueError("请导入或粘贴小说正文。")
+        target = self._target(".mp3") if preview else None
+        if not preview:
+            paths = self._dialog(webview.FileDialog.SAVE, ("MP3 音频 (*.mp3)",), name="小说配音.mp3")
+            if not paths:
+                return None
+            target = paths[0]
+            if target.suffix.lower() != ".mp3":
+                target = Path(str(target)+".mp3")
+            if target.exists() and not self._window.create_confirmation_dialog("覆盖音频",f"是否替换 {target.name}？"):
+                return None
+
+        def work(folder,progress,cancel):
+            chunks = []
+            for line in text.splitlines():
+                line = line.strip()
+                while line:
+                    cut = len(line)
+                    if cut > 160:
+                        cut = max((line.rfind(c,0,160)+1 for c in "。！？；，.!? "), default=0) or 160
+                    chunks.append(line[:cut])
+                    line = line[cut:].strip()
+                    if preview:
+                        break
+                if preview and chunks:
+                    break
+            if not chunks:
+                raise ValueError("没有可朗读的正文。")
+            if preview:
+                chunks = ["\n".join(text.splitlines())[:120]]
+            providers = self._providers(tts)
+            manifest = folder/"parts.txt"
+            with manifest.open("w",encoding="ascii") as listing:
+                for i,part in enumerate(chunks):
+                    progress(f"合成第 {i+1}/{len(chunks)} 段",95*i/len(chunks))
+                    paths = asyncio.run(core.synthesize_cues([core.Cue(0,60,part)],tts["voice"],folder,FF,
+                        allow_overflow=True,providers=providers,cancelled=cancel.is_set,
+                        **{k:tts[k] for k in ("rate","volume","pitch")}))
+                    core.run([FF,"-v","error","-y","-i",str(paths[0]),"-ar","24000","-ac","1",
+                              "-af","apad=pad_dur=0.24",str(folder/f"{i}.wav")])
+                    listing.write(f"file '{i}.wav'\n")
+            progress("正在保存音频",97)
+            tmp=target.with_name(uuid.uuid4().hex+".mp3")
+            try:
+                core.run([FF,"-v","error","-f","concat","-i",str(manifest),"-b:a","96k",str(tmp)])
+                progress("合成完成",100)
+                os.replace(tmp,target)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return self._server.register(target) if preview else str(target)
+        return self._job("novel",token,work)
+
     def task(self,kind,token,data):
         def work(folder,progress,cancel):
             video=self._path(data["mediaId"],"video") if data.get("mediaId") else None
@@ -567,15 +640,18 @@ class Api:
                 if kind=="captions":
                     cues = core.generate_visual_caption_cues(
                         video, cfg, progress, rate=data.get("tts",{}).get("rate","+0%"),
-                        report=progress, control=self._caption_controls[token])
+                        report=progress, control=self._caption_controls[token], preferences=data.get("narration"))
                     rate = data.get("tts", {}).get("rate", "+0%")
                     rows_out = []
                     for cue in cues:
-                        row = asdict(cue)
+                        row = dict(asdict(cue), autoEnd=cue.end)
                         limit = core.caption_limits([cue.start, cue.end], rate)[0]
                         if len(cue.text) > limit:
                             row["reviewLimit"] = limit
                         rows_out.append(row)
+                    warnings = self._caption_controls[token].warnings
+                    if warnings and rows_out:
+                        rows_out[0]["captionWarning"]="；".join(sorted(warnings))
                     return rows_out
                 result=[]
                 for start in range(0,len(rows),24):
@@ -652,19 +728,22 @@ class Api:
                     raise ValueError("请选择克隆方式。")
                 return self._clone(data,folder)
             tts=data["tts"]
+            auto_ends=[float(r["autoEnd"]) if isinstance(r.get("autoEnd"),(float,int)) else None for r in rows]
             configs=self._providers(tts) if kind!="export" or (cues and data["audio"]["generate_voiceover"]) else []
             args=dict(rate=tts["rate"],volume=tts["volume"],pitch=tts["pitch"])
             if kind in ("preview","retake","track"):
                 if not cues:
                     raise ValueError("请先添加脚本。")
-                paths=asyncio.run(core.synthesize_cues(cues,tts["voice"],folder,FF,allow_overflow=kind=="preview" or data["studio"]["natural"],providers=configs,progress=progress,cancelled=cancel.is_set,force=kind=="retake",**args))
+                timing=dict(duration=core.media_duration(FF,video),ends=auto_ends) if kind=="track" else None
+                paths=asyncio.run(core.synthesize_cues(cues,tts["voice"],folder,FF,allow_overflow=kind=="preview" or data["studio"]["natural"],providers=configs,progress=progress,cancelled=cancel.is_set,force=kind=="retake",timing=timing,**args))
                 target=self._target(".mp3")
                 if kind in ("preview","retake"):
                     shutil.copyfile(paths[0],target)
                 else:
-                    core.build_tts_audio(FF,core.media_duration(FF,video),cues,paths,target,sequentialize=data["studio"]["natural"])
+                    core.build_tts_audio(FF,timing["duration"],cues,paths,target,sequentialize=data["studio"]["natural"])
                 asset=self._asset(target,"track")
                 if kind=="track":
+                    asset.update(adjusted=timing.get("adjusted",[]),fast=timing.get("fast",[]))
                     import array,subprocess
                     audio=subprocess.check_output([FF,"-v","error","-i",str(target),"-ac","1","-ar","200","-f","s16le","-"],creationflags=core.NO_CONSOLE)
                     samples=array.array("h",audio)
@@ -676,7 +755,7 @@ class Api:
                 options=data["studio"]
                 audio,styles=data["audio"],data["subtitles"]
                 notes=[core.Cue(c.start,c.end,r["note"]) for c,r in zip(cues,rows) if r.get("note")]
-                return str(core.render(video,cues,notes,target,progress,erasure=data.get("erasure"),subtitle_size=styles["size"],annotation_size=styles["annotation_size"],subtitle_position=tuple(styles.get("position",[.5,.92])),burn_subtitles=styles["burn"],mute_original_audio=audio["mute_original"],separated_music=bool(data.get("separated") and data.get("bgm")),background_music=self._path(data["bgm"],"bgm") if data.get("bgm") else None,background_volume=audio["background_volume"],progress_percent=lambda v:progress("",v*100),voice_id=tts["voice"],tts_rate=args["rate"],tts_volume=args["volume"],tts_pitch=args["pitch"],tts_providers=configs,generate_voiceover=audio["generate_voiceover"],cancelled=cancel.is_set,resolution=options["resolution"],natural=options["natural"],duck=options["duck"],backdrop=options["backdrop"]))
+                return str(core.render(video,cues,notes,target,progress,auto_ends=auto_ends,erasure=data.get("erasure"),subtitle_size=styles["size"],annotation_size=styles["annotation_size"],subtitle_position=tuple(styles.get("position",[.5,.92])),burn_subtitles=styles["burn"],mute_original_audio=audio["mute_original"],separated_music=bool(data.get("separated") and data.get("bgm")),background_music=self._path(data["bgm"],"bgm") if data.get("bgm") else None,background_volume=audio["background_volume"],progress_percent=lambda v:progress("",v*100),voice_id=tts["voice"],tts_rate=args["rate"],tts_volume=args["volume"],tts_pitch=args["pitch"],tts_providers=configs,generate_voiceover=audio["generate_voiceover"],cancelled=cancel.is_set,resolution=options["resolution"],natural=options["natural"],duck=options["duck"],backdrop=options["backdrop"]))
             raise ValueError("未知任务")
         if kind=="export":
             ext=".mov" if data["studio"]["container"]=="MOV" else ".mp4"
@@ -720,7 +799,13 @@ class Api:
 
 def main():
     with tempfile.TemporaryDirectory(prefix="shenghua-web-",ignore_cleanup_errors=True) as folder:
-        server=StudioServer(core.resource_path("."))
+        import zipfile, sys
+        root=core.resource_path(".")
+        if getattr(sys,"frozen",False):
+            root=Path(folder)/"ui"
+            with zipfile.ZipFile(core.resource_path("ui.dat")) as ui:
+                ui.extractall(root)
+        server=StudioServer(root)
         api=Api(server,folder)
         win=webview.create_window("画外声 · AI 视频配音工作台",server.base+"index.html",js_api=api,confirm_close=False,hidden=True,frameless=True,easy_drag=False,width=1480,height=900,min_size=(1080,680),background_color="#09090b")
         api._window=win

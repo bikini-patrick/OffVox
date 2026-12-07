@@ -1,11 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('vsr_worker.py','.'),('packaging/licenses/Spleeter-LICENSE.txt','licenses'),('assets/spleeter','assets/spleeter'),('web','web'),('build/melo-zh-en','melo-zh-en'),('shenghua_studio_redesign.html','.'),('assets/app.ico','assets')]
+datas = [('build/vsr_worker.pyc','.'),('build/ui.dat','.'),('build/helper/update_helper.exe','.'),('packaging/licenses/Spleeter-LICENSE.txt','licenses'),('assets/spleeter','assets/spleeter'),('build/melo-zh-en','melo-zh-en'),('assets/app.ico','assets')]
 binaries = []
 hiddenimports = ['webview.platforms.winforms', 'webview.platforms.edgechromium']
 for package in ('imageio_ffmpeg','edge_tts','opencc','pythonnet','clr_loader','sherpa_onnx'):
-    data, libs, modules = collect_all(package)
+    data, libs, modules = collect_all(package, include_py_files=False)
     datas += data
     binaries += libs
     hiddenimports += modules

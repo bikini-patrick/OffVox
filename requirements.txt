@@ -9,3 +9,8 @@ pyinstaller==6.21.0
 pywebview==6.2.1
 sherpa-onnx==1.13.8
 numpy>=1.26,<3
+
+cryptography>=46
+requests>=2.32
+rjsmin
+rcssmin

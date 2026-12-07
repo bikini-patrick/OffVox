@@ -12,6 +12,7 @@ import threading
 import time
 
 import app as core
+from scene_writer import adapt, options
 
 
 class CaptionControl:
@@ -19,6 +20,7 @@ class CaptionControl:
         self.cancelled = cancelled
         self.paused = threading.Event()
         self.paused_seconds = 0.0
+        self.warnings = set()
 
     def check(self):
         if self.cancelled.is_set():
@@ -60,6 +62,7 @@ class Status:
         self.progress = progress
         self.report = report
         self.control = control
+        self.warnings = control.warnings
         self.label = ""
         self.percent = self.initial = 0.0
         self.start = time.monotonic()
@@ -81,9 +84,9 @@ class Status:
             self.progress(text)
 
 
-def checkpoint_path(video, config, rate, duration):
+def checkpoint_path(video, config, rate, duration, preferences=None):
     stat = video.stat()
-    identity = [2, str(video.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino,
+    identity = [3, options(preferences), str(video.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino,
                 duration, config.provider, config.model, config.base_url, rate]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     return core.tts_cache_root().parent / "caption_resume" / (key + ".json")
@@ -128,26 +131,28 @@ def read_checkpoint(path, count, duration):
         return 0, [], 0, []
 
 
-def analyze_video(video, config, progress, rate, report, control):
+def analyze_video(video, config, progress, rate, report, control, preferences=None):
     status = Status(progress, report, control or CaptionControl(threading.Event()))
     duration = core.media_duration(core.imageio_ffmpeg.get_ffmpeg_exe(), video)
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("视频时长无效。")
+    status.preferences = options(preferences)
+    status.short_video = duration<=60
     count = math.ceil(duration/60)
     # Balance chunks to avoid a very short tail and round-off between cuts.
     edges = [duration*i/count for i in range(count)] + [duration]
-    direct = config.provider == "Qwen API" and re.match(
+    direct = status.preferences["mode"]=="自动" and config.provider == "Qwen API" and re.match(
         r"^qwen(?:[234](?:[.]\d+)?-vl|3[.][5678]|4-max|-vl)", config.model.lower())
-    path = checkpoint_path(video, config, rate, duration)
+    path = checkpoint_path(video, config, rate, duration, status.preferences)
     completed, observations, cursor, edited = read_checkpoint(path, count, duration)
-    status.initial = 80*completed/count + 20*cursor/max(1,len(observations))
+    status.initial = 65*completed/count + 30*cursor/max(1,len(observations))
     status.percent = status.initial
     if completed:
         status.label = f"已恢复 {completed}/{count} 段"
         status("继续上次解析")
     for index in range(completed, count):
         left, right = edges[index:index+2]
-        status.label = f"第 {index+1}/{count} 段"
+        status.label = f"1/3 视觉场记 · 第 {index+1}/{count} 段"
         # Extract representative prior lines plus the exact ending. Never
         # include credentials, frames or video bytes in the saved state.
         stride = max(1, math.ceil(len(observations)/5))
@@ -159,21 +164,27 @@ def analyze_video(video, config, progress, rate, report, control):
             segment = core.frame_observations(video, config, rate, status, left, right-left, context)
         observations.extend(replace(c, start=left+c.start, end=min(right,left+c.end)) for c in segment)
         write_checkpoint(path, index+1, observations)
-        status.percent = 80*(index+1)/count
+        status.percent = 65*(index+1)/count
         status("已保存进度")
 
     if not observations:
         path.unlink(missing_ok=True)
         raise ValueError("未识别到有效画面内容，请更换视觉模型后重试。")
-    status.label = "全文校对"
+    status.label = "2/3 全片统稿"
 
     def save_review(stop, lines):
         write_checkpoint(path, count, observations, stop, lines)
-        status.percent = 80 + 20*stop/len(observations)
+        status.percent = 65 + 30*stop/len(observations)
         status("已校对旁白时长")
 
-    result = core.narrate_events(observations, config, rate, status, force=bool(direct) or count>1,
+    result = core.narrate_events(observations, config, rate, status, force=True,
                                  resume=(cursor, edited), save=save_review)
+    status.label = "3/3 时间轴适配"
+    status("检查断句、重复描述和朗读时长")
+    result = adapt(result, rate, core.caption_limits)
+    if not result:
+        path.unlink(missing_ok=True)
+        raise ValueError("没有可用的旁白内容，请尝试其他模型或分析方式。")
     status.percent = 100
     status("字幕已完成")
     path.unlink(missing_ok=True)

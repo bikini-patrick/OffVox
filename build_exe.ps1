@@ -1,7 +1,12 @@
+param([switch]$SignRelease)
 ﻿$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $projectRoot
-$artifactVersion = 'v1.2.10'
+$artifactVersion =  "v$(python -c 'from offvox_update import VERSION;print(VERSION)')"
+python -m PyInstaller -F -w --distpath build/helper --workpath build/helper-work --specpath build --noconfirm update_helper.py
+if ($LASTEXITCODE) { throw "Helper failed" }
+python tools/bundle_ui.py
+if ($LASTEXITCODE) { throw "UI bundle failed" }
 
 python tools/prepare_tts_model.py
 if ($LASTEXITCODE -ne 0) { throw "Offline voice model preparation failed" }
@@ -11,6 +16,8 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCOD
 
 $packageRoot = Join-Path $projectRoot "build\package\OffVox-$artifactVersion"
 $releaseRoot = Join-Path $projectRoot 'release'
+$licenseTarget = Join-Path $packageRoot 'licenses'
+if (Test-Path -LiteralPath $packageRoot) { $packageRoot += "-" + [guid]::NewGuid().ToString("N") }
 $licenseTarget = Join-Path $packageRoot 'licenses'
 New-Item -ItemType Directory -Force -Path $packageRoot, $licenseTarget, $releaseRoot | Out-Null
 Copy-Item '.\dist\webview\OffVox\OffVox.exe' $packageRoot
@@ -29,8 +36,14 @@ Copy-Item -LiteralPath $ffmpegLicense -Destination (Join-Path $licenseTarget 'im
 $artifact = Join-Path $releaseRoot "OffVox-$artifactVersion-Windows-x64.zip"
 $checksum = "$artifact.sha256"
 Remove-Item -LiteralPath $artifact, $checksum -Force -ErrorAction SilentlyContinue
-Compress-Archive -Path "$packageRoot\*" -DestinationPath $artifact -CompressionLevel Optimal
+python -c "import shutil,sys;shutil.make_archive(sys.argv[1][:-4],'zip',sys.argv[2])" $artifact $packageRoot
+if ($LASTEXITCODE) { throw "Archive failed" }
 $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
 Set-Content -LiteralPath $checksum -Value "$hash  $([IO.Path]::GetFileName($artifact))" -Encoding ascii
 Write-Host "Completed: $artifact"
 Write-Host "SHA-256: $hash"
+
+if ($SignRelease) {
+    python release_offvox.py $packageRoot
+    if ($LASTEXITCODE) { throw "Signing failed" }
+}

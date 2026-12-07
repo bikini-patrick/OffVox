@@ -30,19 +30,18 @@ class LongVideoTests(unittest.TestCase):
                        messages[1]["content"][1:] if part["type"] == "text"]
                 rows = [dict(index=i, text=f"动作{i}" if i<12 else
                              ("小动物警觉地站在草地上" if i==12 else "离开")) for i in ids]
-            elif messages[1]["content"].startswith("["):
-                rows = [dict(index=12, text="小动物警觉地站立")]
             else:
                 rows = json.loads(messages[1]["content"])["observations"]
                 self.assertEqual(rows[12]["limit"], 6)
+                rows[12]["text"]="小动物警觉地站立"
                 if len(messages)>2:
                     self.assertIn("最多 6 字", messages[-1]["content"])
             return json.dumps(dict(items=rows))
         with patch.object(app, "media_duration", return_value=28), \
              patch.object(app, "sample_video_frames", return_value=(28, frames)), \
              patch.object(app, "api_chat_completion", side_effect=reply):
-            cues = app.generate_visual_caption_cues(self.video, self.cfg, lambda _: None)
-        self.assertEqual(len(calls), 6)
+            cues = app.generate_visual_caption_cues(self.video, self.cfg, lambda _: None, preferences={"mode":"高清关键帧"})
+        self.assertEqual(len(calls), 5)
         self.assertEqual(len(cues), 14)
         self.assertEqual(cues[12], app.Cue(24, 26, "小动物警觉地站立"))
         self.assertEqual(cues[13], app.Cue(26, 28, "离开"))
@@ -120,6 +119,45 @@ class LongVideoTests(unittest.TestCase):
     def fail_timeout(self):
         raise TimeoutError()
 
+    @patch("app.time.sleep")
+    def test_reset_reconnects_then_shrinks_without_replaying_completed_rows(self, sleep):
+        import io
+        import urllib.error
+        done, calls, messages = [], [], []
+        def run(a,b):
+            calls.append((a,b))
+            app.api_chat_completion(self.cfg,[],caption_progress=messages.append,adaptive=True)
+            done.extend(range(a,b))
+        def ok():
+            return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+        responses = [ok(), urllib.error.URLError(ConnectionResetError(10054,"reset")),
+                     ConnectionResetError(10054,"reset"), ok(), ok()]
+        with patch("urllib.request.urlopen",side_effect=responses):
+            app.process_ranges(8,4,run,messages.append)
+        self.assertEqual(calls,[(0,4),(4,8),(4,8),(4,6),(6,8)])
+        self.assertEqual(done,list(range(8)))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],[1,2])
+        self.assertTrue(any("连接中断" in msg for msg in messages))
+
+    @patch("app.time.sleep")
+    def test_reset_budget_and_non_retryable_errors(self, sleep):
+        import urllib.error
+        import ssl
+        from http.client import IncompleteRead, RemoteDisconnected
+        def run(a,b):
+            app.api_chat_completion(self.cfg,[],caption_progress=lambda _:None,adaptive=True)
+        for exc in [urllib.error.URLError("[WinError 10054] reset"), RemoteDisconnected(),
+                    IncompleteRead(b"short"), ssl.SSLEOFError()]:
+            with patch("urllib.request.urlopen",side_effect=exc) as send:
+                with self.assertRaisesRegex(RuntimeError,"连接中断.*重试 3 次"):
+                    app.process_ranges(1,1,run,lambda _:None)
+                self.assertEqual(send.call_count,4)
+        for exc in [urllib.error.URLError(ssl.SSLCertVerificationError()),ConnectionRefusedError()]:
+            with patch("urllib.request.urlopen",side_effect=exc) as send:
+                with self.assertRaisesRegex(RuntimeError,"无法连接"):
+                    app.process_ranges(1,1,run,lambda _:None)
+                self.assertEqual(send.call_count,1)
+
     def test_cancel_while_paused_and_inflight(self):
         for paused in [True, False]:
             ctrl = pipeline.CaptionControl(threading.Event())
@@ -173,4 +211,4 @@ class LongVideoTests(unittest.TestCase):
                 self.assertEqual(batches, [0,0,0])
             else:
                 self.assertGreater(sum(batches), 24)
-                self.assertLessEqual(max(batches), 3 if provider=="DeepSeek API" else 6)
+                self.assertLessEqual(max(batches), 9 if provider=="本地视觉模型" else 18)

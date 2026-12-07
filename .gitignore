@@ -18,3 +18,12 @@ release/
 *.wav
 
 credentials.sqlite3*
+
+# Local signing, credentials and project data
+*.dpapi
+*.pfx
+*.p12
+*.sqlite*
+*.db
+*.offvox.json
+OffVoxPublisher/

@@ -19,7 +19,7 @@ def runtime():
     weights = engines / "vsr-1.4.0/_internal/backend/models/sttn-auto/infer_model.pth"
     if not all(p.is_file() for p in (python, upstream / "backend/inpaint/sttn/auto_sttn.py", weights)):
         raise ValueError("本机缺少 VSR AI 修复引擎或模型。")
-    return [str(python), "-I", "-u", str(core.resource_path("vsr_worker.py")), str(upstream), str(weights)]
+    return [str(python), "-I", "-u", str(core.resource_path("vsr_worker.pyc" if getattr(__import__("sys"),"frozen",False) else "vsr_worker.py")), str(upstream), str(weights)]
 
 
 def repair(ffmpeg, input_args, target, dimensions, rect, duration, progress, cancelled, *, speed_first=False, render_command=None, render_dir=None):

@@ -217,7 +217,7 @@ class AIProviderTests(unittest.TestCase):
         )
         self.assertEqual([(cue.start, cue.end, cue.text) for cue in result], [(2.0, 4.0, "汽车驶离停车场")])
 
-    def test_caption_budget_uses_final_intervals_and_rewrites_only_overruns(self):
+    def test_observations_keep_full_detail_before_timed_review(self):
         from json import dumps, loads
         frames = [0.5, 2.5, 6.0]
         bounds = app.visual_caption_boundaries(frames, 8.0)
@@ -228,12 +228,14 @@ class AIProviderTests(unittest.TestCase):
             body = messages[-1]["content"]
             if isinstance(body, list):
                 labels = [part["text"] for part in body if part["type"] == "text"]
-                self.assertIn("最多4字", labels[1])
-                self.assertIn("最多12字", labels[-1])
+                self.assertNotIn("最多", labels[1])
+                self.assertIn("4.250至8.000", labels[-1])
                 texts = ["穿着蓝色衣服的男子打开了大门", "男子进屋", ""]
                 return dumps({"items": [{"index": i, "text": t} for i, t in enumerate(texts)]})
-            self.assertEqual([(r["index"],r["limit"]) for r in loads(body)], [(0,4)])
-            return dumps({"items":[{"index":0,"text":"男子开门"}]})
+            records=loads(body)["observations"]
+            self.assertIn("蓝色衣服",records[0]["text"])
+            self.assertEqual([r["limit"] for r in records],[4,8])
+            return dumps({"items":[{"index":0,"text":"男子开门"},{"index":1,"text":"男子进屋"}]})
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder)/"frame.jpg"
             image.write_bytes(b"frame")
@@ -250,6 +252,7 @@ class AIProviderTests(unittest.TestCase):
             [{"index": 0, "end_index": 2, "text": line},
              {"index": 3, "end_index": 5, "text": ""}],
             [{"index": 6, "text": "保存修改。"}],
+            [{"index":0,"text":line},{"index":1,"text":"保存修改。"}],
         ]
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder) / "frame.jpg"
@@ -259,8 +262,10 @@ class AIProviderTests(unittest.TestCase):
                 app, "api_chat_completion", side_effect=[json.dumps({"items": value}) for value in responses]
             ) as chat:
                 cues = app.generate_visual_caption_cues(image, app.AIProviderConfig(
-                    "本地视觉模型", "local", "http://localhost", "test"), lambda _: None)
-        self.assertEqual([(c.start,c.end,c.text) for c in cues], [(0,9,line),(18,21,"保存修改。")])
+                    "本地视觉模型", "local", "http://localhost", "test"), lambda _: None, preferences={"style":"软件操作教程"})
+        self.assertEqual(len(cues),3)
+        self.assertEqual(cues[0].text+cues[1].text,line)
+        self.assertEqual((cues[0].start,cues[1].end,cues[2].start,cues[2].end),(0,9,18,21))
         self.assertIn(line, chat.call_args_list[1].args[1][-1]["content"][0]["text"])
 
     def test_video_input_and_continuity_edit(self):

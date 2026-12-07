@@ -322,6 +322,35 @@
         }
 
         #launchIntro {position:fixed;inset:0;z-index:1000;overflow:hidden;color:#f7f7fa}
+        dialog.novel-editor{width:min(620px,92vw)}
+        .novel-editor .novel-line{display:flex;gap:10px;align-items:center}
+        .novel-editor .novel-line select{flex:1;min-width:0;margin:0}
+        .novel-editor textarea{height:clamp(120px,30vh,320px);line-height:1.8;font-size:14px}
+        .novel-editor audio{width:100%;height:36px}
+        .novel-editor small,.novel-editor output{color:var(--secondary,#a1a1aa);overflow-wrap:anywhere}
+        .novel-editor [hidden]{display:none!important}
+        dialog.narration-dialog{width:min(458px,92vw)}
+        .narration-dialog [hidden]{display:none!important}
+        .narration-dialog fieldset{border:0;margin:0;min-width:0;padding:0}
+        .narration-dialog :is(legend,.audit-field,small,.narr-confirm){font-size:12px;line-height:1.6;color:var(--secondary,#a1a1aa)}
+        .narration-dialog small{display:block;color:var(--muted,#a1a1aa);overflow-wrap:anywhere}
+        .narr-source{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
+        .narr-source>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .narr-source span{font-weight:600;flex:1}
+        .narr-source small{max-width:50%}
+        .narr-density{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:5px 0;background:var(--field,#09090c);padding:4px;border-radius:11px;border:1px solid var(--theme-line,#ffffff10)}
+        .narr-density label{position:relative;padding:6px;text-align:center;cursor:pointer;font-size:12px;border-radius:7px;color:var(--secondary,#d4d4d8)}
+        .narr-density input{position:absolute;opacity:0;width:1px;height:1px}
+        .narr-density label:has(:checked){background:#315bea;color:white}
+        .narr-density label:has(:focus-visible){outline:2px solid #8fb8ff}
+        #narrModeHelp{margin-top:-7px}
+        .narr-confirm{padding-top:10px;border-top:1px solid var(--theme-line,#ffffff14)}
+        #visionModel[hidden]{display:none!important}
+        #visionModel:not([hidden]){margin-top:7px}
+        #visionHint{font-size:12px;line-height:1.55;margin-top:6px;color:var(--muted,#a1a1aa);overflow-wrap:anywhere}
+        #visionHint.invalid{color:#fda4af}
+        html[data-theme="light"] #visionHint.invalid{color:#b91c40}
+        #visionModel[aria-invalid="true"]{border-color:#fb7185!important}
         #launchIntro[hidden]{display:none}
         #launchVeil {position:absolute;inset:0;background:radial-gradient(ellipse at 50% 46%,#191a2c 0%,#101016 44%,#0e0e12 100%)}
         #launchBrand {position:absolute;top:0;left:0;display:flex;align-items:center;gap:17px;transform:translate(calc(50vw - 50%),calc(50vh - 32px)) scale(.96);opacity:.15;transform-origin:0 0;will-change:transform,opacity;white-space:nowrap}
@@ -392,7 +421,7 @@
                 <div class="leading-tight">
                     <div class="brand-title-row text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
                         画外声
-                        <span class="brand-pro-badge">OffVox</span>
+                        <button type="button" class="brand-pro-badge" id="versionCheck" title="检查更新">v1.3.0</button>
                     </div>
                     <div class="text-[10px] text-zinc-500 hidden sm:block">AI 视频配音工作台</div>
                 </div>
@@ -478,6 +507,7 @@
                 <button type="button" class="nav-rail-btn" data-view="export" aria-pressed="false" onclick="openExportModal()"><i data-lucide="share"></i><span>导出</span></button>
                 <span class="rail-rule" aria-hidden="true"></span>
                 <button type="button" id="chatOpen" class="rail-tool" aria-label="AI 对话助手" title="AI 对话助手" aria-haspopup="dialog" aria-controls="chatPanel"><i data-lucide="message-circle"></i><span>助手</span></button>
+                <button type="button" class="rail-tool" title="小说配音" aria-label="小说配音" onclick="openNovel()"><i data-lucide="book-open"></i><span>小说</span></button>
                 <button type="button" id="cloneVoiceBtn" class="rail-tool" aria-label="克隆音色" title="克隆音色" aria-haspopup="dialog" aria-controls="cloneModal" onclick="openCloneModal()"><i data-lucide="audio-lines"></i><span>克隆</span></button>
             </div>
 
@@ -948,16 +978,18 @@
                             <span id="visionStatus" class="text-[10px] px-1.5 py-0.5 rounded text-zinc-400">未测试</span>
                         </div>
                         <div>
-                            <label class="text-[11px] text-zinc-400 block mb-1">推理服务</label>
-                            <select class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
+                            <label class="text-[11px] text-zinc-400 block mb-1" for="visionProvider">推理服务</label>
+                            <select id="visionProvider" class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
                                 <option>本地离线视觉引擎 (默认)</option>
                                 <option>Gemini 视觉多模态</option>
                                 <option>OpenAI Compatible API</option>
                             </select>
                         </div>
                         <div>
-                            <label class="text-[11px] text-zinc-400 block mb-1">模型名称</label>
-                            <input type="text" value="qwen2.5-vl-local" class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
+                            <label for="visionPreset" class="text-[11px] text-zinc-400 block mb-1">视频理解模型</label>
+                            <select id="visionPreset" aria-describedby="visionHint" class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500"></select>
+                            <input id="visionModel" hidden type="text" autocomplete="off" spellcheck="false" placeholder="输入模型名称或部署 ID" aria-label="手动输入模型名称" aria-describedby="visionHint" class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
+                            <p id="visionHint" aria-live="polite"></p>
                         </div>
                         <div>
                             <div class="inspector-key-line"><label for="clearVisionKeyField">接口密钥 (API Key)</label><button id="clearVisionKey" type="button" hidden><i data-lucide="eraser"></i>清除已存密钥</button></div>
@@ -966,7 +998,6 @@
                                 <button onclick="runAction('test')" class="px-2.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-zinc-300 border border-white/10 transition-colors">测试</button>
                             </div>
                         </div>
-                        <p class="text-[10px] text-zinc-500 leading-relaxed">支持视频输入的千问模型会接收压缩后的无声视频；其他服务使用关键帧生成连贯旁白。</p>
                     </div>
 
                     <!-- 配音服务 -->
@@ -974,7 +1005,7 @@
                         <span class="text-xs font-semibold text-zinc-200 block">TTS 配音服务</span>
                         <div>
                             <label class="text-[11px] text-zinc-400 block mb-1">选择配音服务</label>
-                            <select class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
+                            <select id="ttsProvider" class="w-full bg-studio-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-blue-500">
                                 <option>Edge TTS（免费）</option>
                             </select>
                         </div>

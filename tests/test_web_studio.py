@@ -36,6 +36,26 @@ class WebStudioTests(unittest.TestCase):
         self.window = BridgeWindow()
         self.api._window = self.window
 
+    def test_novel(self):
+        path=self.root/"book.txt"
+        path.write_bytes("第一章 晨光\n小院的门开了。".encode("gb18030"))
+        with patch.object(self.api,"_dialog",return_value=[path]):
+            text=self.api.novel_text()["text"]
+        self.assertTrue(text.startswith("第一章"))
+        out=self.root/"chapter.mp3"
+        tts=dict(provider=app.TTS_PROVIDER_LOCAL,voice="melo-zh-en",rate="+0%",volume="+0%",pitch="+0Hz")
+        with patch.object(self.api,"_dialog",return_value=[out]),patch.object(app,"tts_cache_root",return_value=self.root/"cache"):
+            for preview in (True,False):
+                self.window.finished.clear()
+                self.api.novel_audio("novel",text,tts,preview)
+                self.assertTrue(self.window.finished.wait(90))
+                event=self.window.events[-1]
+                self.assertEqual(event["status"],"done",event)
+                if preview:
+                    with urllib.request.urlopen(event["result"]) as stream:
+                        self.assertGreater(len(stream.read()),100)
+        self.assertGreater(app.media_duration(FF,out),1)
+
     def test_range_and_private_routes(self):
         source = self.root / "clip.mp4"
         source.write_bytes(b"0123456789")

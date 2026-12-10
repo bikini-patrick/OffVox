@@ -421,7 +421,7 @@
                 <div class="leading-tight">
                     <div class="brand-title-row text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
                         画外声
-                        <button type="button" class="brand-pro-badge" id="versionCheck" title="检查更新">v1.3.0</button>
+                        <button type="button" class="brand-pro-badge" id="versionCheck" title="检查更新">v1.3.2</button>
                     </div>
                     <div class="text-[10px] text-zinc-500 hidden sm:block">AI 视频配音工作台</div>
                 </div>
@@ -869,7 +869,7 @@
                                 <span class="text-zinc-400">语速</span>
                                 <span id="rateVal" class="font-mono text-blue-400">+10%</span>
                             </div>
-                            <input id="rateSlider" type="range" min="-50" max="50" value="10" oninput="updateSliderLabel('rate', this.value, '%')" class="w-full studio-slider">
+                            <input id="rateSlider" aria-label="配音语速" aria-describedby="alignHint" type="range" min="-50" max="50" value="10" oninput="updateSliderLabel('rate', this.value, '%')" class="w-full studio-slider">
                         </div>
 
                         <!-- 音量 -->
@@ -898,6 +898,7 @@
                             <button onclick="setAlignMode(this)" class="align-btn py-1.5 rounded-md text-[11px] font-medium bg-blue-600/20 text-blue-300 border border-blue-500/30 transition-all">按字幕时长对齐</button>
                             <button onclick="setAlignMode(this)" class="align-btn py-1.5 rounded-md text-[11px] font-medium text-zinc-400 hover:text-zinc-200 border border-transparent transition-all">统一自然语速</button>
                         </div>
+                        <p id="alignHint" class="text-[11px] leading-relaxed text-zinc-400" aria-live="polite">超出字幕时长时自动加速。拖动语速滑块可切换到自然语速。</p>
                     </div>
 
                     <!-- 音频处理开关 -->
@@ -970,6 +971,13 @@
                             <button type="button" data-theme-mode="light">明亮</button>
                             <button type="button" data-theme-mode="auto">跟随系统</button>
                         </div>
+                    </section>
+                    <section class="appearance-card cache-card" aria-labelledby="cacheTitle">
+                        <div class="flex items-center justify-between">
+                            <h3 id="cacheTitle">配音缓存</h3>
+                            <button type="button" id="cacheClear" class="text-xs text-blue-400 hover:underline">清理缓存</button>
+                        </div>
+                        <small id="cacheUsage" role="status">自动保留最近使用的配音，最多 1 GB</small>
                     </section>
                     <!-- 视频内容理解 -->
                     <div class="p-3.5 rounded-xl bg-studio-850/70 border border-white/[0.06] space-y-3">
@@ -1068,7 +1076,7 @@
         <div class="chat-compose"><div id="chatStatus" role="status"></div><div class="inline-feedback" aria-live="polite"></div><div class="chat-card">
             <textarea id="chatInput" rows="2" maxlength="4000" aria-label="给配音助手发消息" placeholder="输入问题，例如：怎么让教程的开场更自然？"></textarea>
             <div class="chat-controls"><button id="chatScript" aria-pressed="false" title="将当前字幕附在本次请求中，最多 6000 字"><i data-lucide="file-text" aria-hidden="true"></i><span></span></button>
-                <small title="Shift+Enter 换行">Enter 发送</small><button id="chatSend">发送 <i data-lucide="arrow-up" aria-hidden="true"></i></button></div>
+                <small title="Shift+Enter 换行">Enter 发送</small><button id="chatStop" hidden type="button"><i data-lucide="square" aria-hidden="true"></i>停止生成</button><button id="chatSend">发送 <i data-lucide="arrow-up" aria-hidden="true"></i></button></div>
         </div></div>
     </dialog>
 
@@ -1257,10 +1265,11 @@
                         ? 'bg-blue-500/10 border-blue-500/40 shadow-sm'
                         : 'bg-studio-900/60 border-white/[0.05] hover:border-white/15 hover:bg-studio-850/80'
                 }`;
+                row.id="script-cue-"+sub.id;
                 row.dataset.active=String(isActive);
                 row.onclick = (event) => {
                     if(event.ctrlKey || event.metaKey){toggleCueSelection(sub.id);return}
-                    activeSubId = sub.id;
+                    highlightActiveCue(sub.id);
                     seekTime(sub.start);
                 };
 
@@ -1330,7 +1339,7 @@
                 block.textContent = sub.text;
                 block.onclick = (e) => {
                     e.stopPropagation();
-                    activeSubId = sub.id;
+                    highlightActiveCue(sub.id);
                     seekTime(sub.start);
                 };
                 trackEl.appendChild(block);
@@ -1463,17 +1472,37 @@
 
 
 
+        function highlightActiveCue(id) {
+            if(id===activeSubId)return;
+            const previous=activeSubId;
+            activeSubId=id;
+            for(const key of [previous,id]){
+                const active=key===id||multiSelection.has(key);
+                for(const [prefix,on,off] of [
+                    ["script-cue-","bg-blue-500/10 border-blue-500/40 shadow-sm","bg-studio-900/60 border-white/[0.05] hover:border-white/15 hover:bg-studio-850/80"],
+                    ["timeline-cue-","bg-indigo-500/35 border-indigo-400 text-white z-10","bg-zinc-800/90 border-white/10 text-zinc-300 hover:border-indigo-400/50"]
+                ]){
+                    const node=document.getElementById(prefix+key);
+                    if(!node)continue;
+                    node.dataset.active=String(active);
+                    node.classList.remove(...(active?off:on).split(" "));
+                    node.classList.add(...(active?on:off).split(" "));
+                }
+            }
+        }
+
         function syncPlaybackUI() {
             document.getElementById('currentTimeDisplay').textContent = formatTimecode(currentTime);
             updatePlayheadUI();
 
-            const matched = subtitles.find(s => currentTime >= s.start && currentTime <= s.end);
-            if (matched && matched.id !== activeSubId) {
-                activeSubId = matched.id;
-                renderSubtitles();
-            } else {
-                updateLiveSubtitle();
-            }
+            const matched = currentCue();
+            if(matched)highlightActiveCue(matched.id);
+            updateLiveSubtitle(matched);
+        }
+
+        function currentCue(){
+            return subtitles.find(s=>currentTime>=s.start && currentTime<s.end)
+                || (currentTime===TOTAL_DURATION && subtitles.at(-1)?.end===currentTime ? subtitles.at(-1) : null);
         }
 
         function updatePlayheadUI() {
@@ -1486,8 +1515,7 @@
         }
 
         // 更新视频画面上的实时字幕
-        function updateLiveSubtitle() {
-            const matched = subtitles.find(s => currentTime >= s.start && currentTime <= s.end) ;
+        function updateLiveSubtitle(matched=currentCue()) {
             const overlay = document.getElementById('videoSubtitleOverlay');
             const textEl = document.getElementById('liveSubtitleText');
             const enEl = document.getElementById('liveSubtitleEn');
@@ -1507,6 +1535,7 @@
 
         // 右侧检查器标签页切换
         function switchInspectorTab(tab) {
+            if(tab==="engine" && typeof refreshCacheUsage==="function")refreshCacheUsage();
             document.querySelectorAll('.inspector-panel').forEach(p => p.classList.add('hidden'));
             document.querySelectorAll('.inspector-tab-btn').forEach(b => {
                 b.className = 'inspector-tab-btn py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-200 transition-all';
@@ -1555,20 +1584,35 @@
 
         function resetAudioSliders() {
             let modified = false;
+            const rate = document.getElementById("rateSlider");
+            const resetRate = rate.value !== rate.defaultValue;
             for (const [key, unit] of [["rate", "%"], ["vol", "%"], ["pitch", "Hz"]]) {
                 const slider = document.getElementById(key + "Slider");
                 modified ||= slider.value !== slider.defaultValue;
                 slider.value = slider.defaultValue;
                 updateSliderLabel(key, slider.value, unit);
             }
-            if (modified) changed();
+            if (resetRate) applyManualRate();
+            else if (modified) changed();
             showToast('声学参数已重置为默认', 'info');
         }
 
-        function setAlignMode(btn) {
+        function applyManualRate() {
+            // A manual rate must survive the final mix, even for short subtitle slots.
+            setAlignMode(document.querySelectorAll(".align-btn")[1], false);
+            audition.pause();
+            changed();
+        }
+
+        function setAlignMode(btn, notify=true) {
             const next = btn === document.querySelectorAll(".align-btn")[1];
-            if(natural!==next && activeMedia)changed();
-            natural=next;
+            const modified = natural !== next;
+            natural = next;
+            const hint = document.getElementById("alignHint");
+            hint.textContent = natural
+                ? "按所选语速朗读，长句会顺延后续配音。调整后请重新合成。"
+                : "超出字幕时长时自动加速。拖动语速滑块可切换到自然语速。";
+            if (modified && notify && activeMedia) changed();
             document.querySelectorAll('.align-btn').forEach(b => {
                 b.className = 'align-btn py-1.5 rounded-md text-[11px] font-medium text-zinc-400 hover:text-zinc-200 border border-transparent transition-all';
             });
@@ -1614,9 +1658,11 @@
                 note.textContent="导出时擦除原字幕 · "+method;
             }
             document.getElementById('exportPath').value=outputDir||"跟随源视频目录";
-            document.getElementById('exportProgressWrap').classList.add('hidden');
-            document.getElementById('exportBar').style.width = '0%';
-            document.getElementById('startExportBtn').disabled = false;
+            if(!exportJob){
+                document.getElementById('exportProgressWrap').classList.add('hidden');
+                document.getElementById('exportBar').style.width = '0%';
+                document.getElementById('startExportBtn').disabled = false;
+            }
             modal.classList.remove('hidden');
             modal.classList.add('flex');
         }

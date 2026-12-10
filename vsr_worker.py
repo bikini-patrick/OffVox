@@ -44,7 +44,13 @@ def main():
             frames = model.decoder(repaired).tanh().add_(1).mul_(127.5).byte()
             sys.stdout.buffer.write(frames.permute(0, 2, 3, 1).contiguous().numpy().tobytes())
             processed += count
-            counter.write_text(str(processed), encoding="ascii")
+            # Progress is advisory. A reader temporarily holding the file must not abort inference.
+            pending_status = counter.with_suffix(".next")
+            try:
+                pending_status.write_text(str(processed), encoding="ascii")
+                pending_status.replace(counter)
+            except OSError:
+                pass
             past = (past + pending[:count])[-2:]
             pending = pending[count:]
 

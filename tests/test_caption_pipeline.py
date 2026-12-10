@@ -132,7 +132,7 @@ class LongVideoTests(unittest.TestCase):
             return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
         responses = [ok(), urllib.error.URLError(ConnectionResetError(10054,"reset")),
                      ConnectionResetError(10054,"reset"), ok(), ok()]
-        with patch("urllib.request.urlopen",side_effect=responses):
+        with patch("app.api_open",side_effect=responses):
             app.process_ranges(8,4,run,messages.append)
         self.assertEqual(calls,[(0,4),(4,8),(4,8),(4,6),(6,8)])
         self.assertEqual(done,list(range(8)))
@@ -148,12 +148,12 @@ class LongVideoTests(unittest.TestCase):
             app.api_chat_completion(self.cfg,[],caption_progress=lambda _:None,adaptive=True)
         for exc in [urllib.error.URLError("[WinError 10054] reset"), RemoteDisconnected(),
                     IncompleteRead(b"short"), ssl.SSLEOFError()]:
-            with patch("urllib.request.urlopen",side_effect=exc) as send:
+            with patch("app.api_open",side_effect=exc) as send:
                 with self.assertRaisesRegex(RuntimeError,"连接中断.*重试 3 次"):
                     app.process_ranges(1,1,run,lambda _:None)
                 self.assertEqual(send.call_count,4)
         for exc in [urllib.error.URLError(ssl.SSLCertVerificationError()),ConnectionRefusedError()]:
-            with patch("urllib.request.urlopen",side_effect=exc) as send:
+            with patch("app.api_open",side_effect=exc) as send:
                 with self.assertRaisesRegex(RuntimeError,"无法连接"):
                     app.process_ranges(1,1,run,lambda _:None)
                 self.assertEqual(send.call_count,1)

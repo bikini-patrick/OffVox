@@ -1,5 +1,5 @@
 param([switch]$SignRelease)
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $projectRoot
 $artifactVersion =  "v$(python -c 'from offvox_update import VERSION;print(VERSION)')"

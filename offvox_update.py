@@ -6,7 +6,7 @@ import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from offvox_public import PUBLIC
 
-VERSION = "1.3.0"
+VERSION = "1.3.2"
 LATEST = "https://gitee.com/api/v5/repos/happy0314/OffVox/releases/latest"
 BASE = "https://gitee.com/happy0314/OffVox/releases/download/v"
 CONFIG = Path(os.getenv("LOCALAPPDATA",Path.home()))/"OffVox"/"updates.json"
@@ -107,17 +107,22 @@ class UpdateBridge:
         except (OSError,ValueError):
             self._prefs={}
 
-    def update_novel_draft(self,text):
-        CONFIG.parent.mkdir(parents=True,exist_ok=True)
-        CONFIG.with_name("novel-recovery.txt").write_text(text,"utf8")
+    def acknowledge_novel(self, digest):
+        draft=CONFIG.with_name("novel-recovery.txt")
+        if draft.exists() and hashlib.sha256(draft.read_bytes()).hexdigest()==digest:
+            draft.unlink(missing_ok=True)
 
     def update_ready(self):
         work=os.environ.pop("OV_WORK","")
         if work and Path(work).parent==Path(sys.executable).parent and Path(work).name.startswith(".ov-"):
             (Path(work)/"ready").touch()
         draft=CONFIG.with_name("novel-recovery.txt")
-        novel=draft.read_text("utf8") if draft.exists() else ""
-        return dict(version=VERSION,novel=novel,auto=self._prefs.get("auto",True),skip=self._prefs.get("skip",""),
+        try:
+            raw=draft.read_bytes()
+            novel=raw.decode("utf8")
+        except (OSError,UnicodeError):
+            raw,novel=b"",""
+        return dict(version=VERSION,novel=novel,digest=hashlib.sha256(raw).hexdigest(),auto=self._prefs.get("auto",True),skip=self._prefs.get("skip",""),
                     failed=bool(os.environ.pop("OV_FAILED","")))
 
     def update_preferences(self,auto,skip):
@@ -152,8 +157,18 @@ class UpdateBridge:
     def update_cancel(self):
         self._cancel_update.set()
 
+    def _discard_stage(self):
+        stage,self._stage=self._stage,None
+        if stage and stage.parent==Path(sys.executable).parent and stage.name.startswith(".ov-"):
+            shutil.rmtree(stage,ignore_errors=True)
+
+    def update_discard(self):
+        with self._update_lock:
+            self._discard_stage()
+
     def update_download(self):
         with self._update_lock:
+            self._discard_stage()
             self._cancel_update.clear()
             self._speed=[0,0]
             stage=None
@@ -190,12 +205,19 @@ class UpdateBridge:
                 if stage:
                     shutil.rmtree(stage,ignore_errors=True)
 
-    def update_install(self):
+    def update_install(self, novel=""):
         with self._lock,self._update_lock:
             if self._jobs or self._closing or self._microphone or self._cancel_update.is_set() or not self._stage:
                 return False
+            if novel:
+                CONFIG.parent.mkdir(parents=True,exist_ok=True)
+                draft=CONFIG.with_name("novel-recovery.txt")
+                tmp=draft.with_suffix(".tmp")
+                tmp.write_bytes(novel.encode("utf8"))
+                tmp.replace(draft)
             subprocess.Popen([str(self._stage/"update_helper.exe"),str(os.getpid())],
                              env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT="1"),cwd=self._stage)
+            self._stage=None  # The external helper now owns this directory.
             self._closing=True
         self.force_close_window()
         return True

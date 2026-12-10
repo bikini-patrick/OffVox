@@ -57,3 +57,10 @@
 .chat-subtitle-choices{display:grid;gap:5px;margin-bottom:8px}
 .chat-subtitle-choices button{text-align:left;background:#ffffff09;border:1px solid #818cf84d}
 .chat-subtitle-choices button:hover{background:#6366f123}
+
+#chatPanel #chatStop[hidden],#chatPanel #chatSend[hidden]{display:none!important}
+#chatStop{display:flex;align-items:center;gap:6px;border-radius:8px;height:28px;padding:0 10px;color:#fff;background:#be3453;font-size:12px;font-weight:600}
+#chatStop:hover{background:#a82142}
+#chatStop svg{fill:currentColor;width:10px;height:10px}
+.cache-card small{display:block;font-size:12px;opacity:.8;margin-top:8px;line-height:1.6}
+.cache-card .flex h3{margin:0}

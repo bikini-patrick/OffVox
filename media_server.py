@@ -26,6 +26,8 @@ class StudioServer:
                 self.serve(True)
 
             def serve(self, body):
+                if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+                    return self.send_error(403)
                 route = urlsplit(self.path).path
                 if not route.startswith(owner.prefix):
                     return self.send_error(404)
@@ -85,6 +87,10 @@ class StudioServer:
         key = "video/" + secrets.token_urlsafe(24)
         self.files[key] = Path(path)
         return self.base + key
+
+    def unregister(self,url):
+        if isinstance(url,str) and url.startswith(self.base+"video/"):
+            return self.files.pop(url[len(self.base):],None)
 
     def close(self):
         self.http.shutdown()

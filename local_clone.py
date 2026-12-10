@@ -1,4 +1,5 @@
 """Offline reference-conditioned Chinese/English speech using ZipVoice."""
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -38,7 +39,12 @@ def installed():
     return (root / ".complete").is_file() and all((root / name).is_file() for name in FILES | {"vocos_24khz.onnx", "espeak-ng-data/phontab"})
 
 
-def install(progress, sources=None):
+def install(progress, sources=None, cancelled=None):
+    def check():
+        if cancelled and cancelled():
+            from app import RenderCancelled
+            raise RenderCancelled("已取消模型准备。")
+    check()
     with _install_lock:
         if installed():
             return
@@ -56,11 +62,15 @@ def install(progress, sources=None):
                           urllib.request.urlopen(RELEASE + remote, timeout=90))
                 with source, path.open("wb") as out:
                     count = 0
-                    while chunk := source.read(1024 * 1024):
+                    interval = 4 * 1024 * 1024
+                    threshold = interval
+                    while chunk := source.read(256 * 1024):
+                        check()
                         out.write(chunk)
                         checksum.update(chunk)
                         count += len(chunk)
-                        if count % (4 * 1024 * 1024) == 0:
+                        if count >= threshold:
+                            threshold += interval
                             progress(f"准备 {name}：已读取 {count // 1048576} MB")
                 if checksum.hexdigest() != digest:
                     raise ValueError("模型文件校验失败，请重试。")
@@ -70,6 +80,7 @@ def install(progress, sources=None):
                 progress("正在解压本地克隆模型…")
                 with tarfile.open(path, "r|bz2") as archive:
                     for member in archive:
+                        check()
                         parts = Path(member.name).parts
                         if (not member.isfile() or len(parts) < 2 or parts[0] != PACKAGE
                                 or ".." in parts or parts[1] not in FILES | {"espeak-ng-data"}):
@@ -77,7 +88,9 @@ def install(progress, sources=None):
                         target = ready.joinpath(*parts[1:])
                         target.parent.mkdir(parents=True, exist_ok=True)
                         with archive.extractfile(member) as src, target.open("wb") as dst:
-                            shutil.copyfileobj(src, dst)
+                            while chunk := src.read(1024*1024):
+                                check()
+                                dst.write(chunk)
             if not all((ready / name).is_file() for name in FILES | {"vocos_24khz.onnx", "espeak-ng-data/phontab"}):
                 raise ValueError("模型包缺少必要文件。")
             (ready / ".complete").touch()
@@ -139,6 +152,23 @@ def save_profile(wav, transcript, name):
     return voice, label
 
 
+@lru_cache(maxsize=3)
+def _filtered_reference(ref, mtime_ns, size):
+    import numpy as np
+    # Process at inference time so previously saved voices also benefit.
+    import subprocess
+    import imageio_ffmpeg
+    rate, _ = reference(ref)
+    filtered = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(ref),
+        "-af", "highpass=f=65,afftdn=nr=8:nf=-48:tn=1", "-f", "f32le", "-"],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    samples = np.frombuffer(filtered.stdout, dtype="<f4").copy()
+    if not samples.size or np.max(np.abs(samples)) < .002:
+        raise ValueError("参考录音中没有足够清晰的人声，请换一段近距离录音。")
+    return rate,samples
+
+
 def synthesize(text, target, voice):
     import numpy as np
     import sherpa_onnx
@@ -149,18 +179,9 @@ def synthesize(text, target, voice):
     if not installed():
         raise ValueError("缺少 ZipVoice 模型，请在「克隆音色」中下载。")
     transcript = json.loads((profile / "profile.json").read_text(encoding="utf8"))["text"]
-    # Process at inference time so previously saved voices also benefit.
-    import subprocess
-    import imageio_ffmpeg
     ref = profile / "ref.wav"
-    rate, _ = reference(ref)
-    filtered = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(ref),
-        "-af", "highpass=f=65,afftdn=nr=8:nf=-48:tn=1", "-f", "f32le", "-"],
-        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    samples = np.frombuffer(filtered.stdout, dtype="<f4").copy()
-    if not samples.size or np.max(np.abs(samples)) < .002:
-        raise ValueError("参考录音中没有足够清晰的人声，请换一段近距离录音。")
+    stat = ref.stat()
+    rate, samples = _filtered_reference(ref,stat.st_mtime_ns,stat.st_size)
     root = model_dir()
     with _inference_lock:
         if _engine is None or _engine_dir != root:

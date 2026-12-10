@@ -45,11 +45,17 @@ function markSaved(caption){
     dot.title=caption==="草稿已保存"&&dirty?"草稿已保存，项目有未保存的更改":caption;
     if(caption!=="草稿已保存"||!dirty)dot.classList.replace("bg-amber-400","bg-emerald-500");
 }
+let lastAudition=null;
+function dropTrack(item){
+    const old=item.track;
+    item.track=null;
+    if(old)releaseMedia([old]);
+}
 function changed(){
     scheduleCuePlan();
     if(activeMedia){
         activeMedia.editVersion=(activeMedia.editVersion||0)+1;
-        activeMedia.track=null;
+        dropTrack(activeMedia);
     }
     revision++;markDirty();track=null;narration.pause();narration.removeAttribute("src");
     drawPeaks();syncSound();
@@ -138,7 +144,7 @@ modelPreset.onchange=()=>{
 };
 function providerChanged(ai){
     const provider=visionSelect.value,v=config.vision[provider],pref=config.visionPreferences?.[provider];
-    endpoint.value=ai?.base_url||pref?.base_url||v.base_url;
+    endpoint.value=pref?.base_url||v.base_url;
     loadModelChoices(provider,ai?.model||pref?.model||visionModels[provider]?.[0]||v.model);
     visionKey.disabled=provider==="本地离线";
     renderKey(visionSelect,visionKey);invalidateService();clearFeedback("test");
@@ -161,7 +167,15 @@ function voiceOptions(){
     renderKey(ttsSelect,ttsKey);
     $("timelineVoiceLabel").textContent=$("voiceSelect").selectedOptions[0]?.text||"";
 }
-let keyWrites=Promise.resolve();
+const keyWrites=new Map();
+async function waitForKey(provider){
+    await keyWrites.get(provider);
+}
+async function waitForTaskKey(kind,extra){
+    if(["test","captions","translate","polish"].includes(kind))return waitForKey(visionSelect.value);
+    if(kind==="clone"&&extra.mode==="cloud")return waitForKey(config.cloudCloneTts);
+    if(["track","preview","retake","export"].includes(kind))return waitForKey(ttsSelect.value);
+}
 function renderKey(select,field){
     const saved=savedKeys.has(select.value);
     field.value="";
@@ -171,14 +185,24 @@ function renderKey(select,field){
 function writeKey(select,field,value){
     const provider=select.value;
     if(select===visionSelect)invalidateService();
-    keyWrites=keyWrites.catch(()=>{}).then(async()=>{
+    const write=Promise.resolve(keyWrites.get(provider)).catch(()=>{}).then(async()=>{
         await api().set_key(provider,value);
         if(value)savedKeys.add(provider);else savedKeys.delete(provider);
         updateServiceStatus();
         if(select.value===provider && field.value.trim()===value)renderKey(select,field);
     });
-    keyWrites.then(()=>scheduleCuePlan(true),()=>{});
-    keyWrites.catch(()=>showToast("密钥未能保存，请重新输入。","warn","test"));
+    keyWrites.set(provider,write);
+    write.then(()=>{
+        if(keyWrites.get(provider)===write){
+            keyWrites.delete(provider);
+            scheduleCuePlan(true);
+        }
+    },()=>{
+        if(keyWrites.get(provider)!==write)return;
+        if(select.value===provider && field.value.trim()===value)field.value="";
+        showToast("密钥未能保存，请重新输入。","warn","test");
+    });
+
 }
 function normalize(rows){
     return rows.map(row=>({...row,id:nextId++,start:Number(row.start),end:Number(row.end),text:String(row.text||""),
@@ -244,6 +268,16 @@ function renderLibrary(){
     }
     lucide.createIcons();
 }
+function releaseMedia(items){
+    if(!items.length)return;
+    const assets=list=>list.flatMap(m=>[m,m.track,m.bgm]).filter(Boolean);
+    const keep=assets([...entries.values()]);
+    const urls=a=>[a.url,a.poster,a.proxy].filter(Boolean);
+    const used=new Set(keep.flatMap(urls)),ids=new Set(keep.map(a=>a.id));
+    const removed=assets(items);
+    api().release_media(removed.map(a=>a.id).filter(id=>id&&!ids.has(id)),
+        removed.flatMap(urls).filter(url=>!used.has(url))).catch(()=>{});
+}
 async function removeMedia(item){
     if(!entries.has(item.id))return;
     const current=item===activeMedia;
@@ -257,6 +291,7 @@ async function removeMedia(item){
         markDirty();
         renderLibrary();
     }
+    releaseMedia([item]);
     showToast("已从项目中移除「"+item.name+"」");
 }
 function activate(item){
@@ -315,14 +350,14 @@ async function saveProject(draft){
     }
 }
 function reset(){
-    clearChatSession();epoch++;activate(null);entries.clear();renderLibrary();restoreOptions(defaultSettings);lastDraft="";dirty=false;
+    clearChatSession();epoch++;activate(null);const previous=[...entries.values()];entries.clear();releaseMedia(previous);renderLibrary();restoreOptions(defaultSettings);lastDraft="";dirty=false;
     outputDir="";$("projectTitle").textContent="未命名项目";markSaved("新项目");
 }
 async function newProject(){if(!dirty||await studioConfirm({title:"新建项目？",desc:"当前未保存的更改将被放弃。",okText:"新建项目",danger:true}))reset()}
 async function openProject(draft){
     if(dirty&&!await studioConfirm({title:"打开项目？",desc:"当前工作区将被替换，未保存的更改将丢失。",okText:"继续打开",danger:true}))return;
     await job("open",token=>api().open_project(token,draft),result=>{
-        reset();restoreOptions(result.project);addMedia(result.media);bgm=result.bgm;
+        reset();restoreOptions(result.project);addMedia(result.media);bgm=activeMedia?.bgm||result.bgm;
         if(activeMedia)activeMedia.bgm=bgm;setMusic();outputDir=result.project.output_directory||"";
         $("projectTitle").textContent=result.name;dirty=false;markSaved("项目已打开");
     },false);
@@ -449,14 +484,14 @@ window.studioEvent=e=>{
         if(entries.get(item.id)!==item || (item.editVersion||0)!==ctx.editVersion)return;
         if(item!==activeMedia){
             if(e.status==="done"){
-                if(ctx.kind==="track"){applyMeasuredTiming(item.cues,e.result);item.track=e.result}
-                else if(ctx.kind==="retake")item.track=null;
+                if(ctx.kind==="track"){applyMeasuredTiming(item.cues,e.result);dropTrack(item);item.track=e.result}
+                else if(ctx.kind==="retake")dropTrack(item);
                 else{
                     item.undoStack=[...(item.undoStack||[]),JSON.stringify(item.cues)].slice(-25);
                     item.redoStack=[];
                     item.cues=normalize(e.result);
                     item.editVersion=ctx.editVersion+1;
-                    item.track=null;
+                    dropTrack(item);
                     markDirty();
                 }
                 showToast(item.name+" · "+taskLabels[ctx.kind]+"已完成","success",ctx.kind);
@@ -498,7 +533,7 @@ async function runAction(kind,extra={}){
     if(Array.from(pending.values()).some(x=>x.kind===kind))return showToast("该任务正在执行");
     if((["track","translate","polish"].includes(kind)||(kind==="export"&&generate.checked&&!bgm&&!activeMedia?.separated&&!activeMedia?.erasure))&&!subtitles.length)return showToast("请先添加脚本","warn",kind);
     const requestedMedia=activeMedia;
-    try{await keyWrites}catch(error){showToast(error.message||String(error),"warn",kind,()=>runAction(kind,extra));return}
+    try{await waitForTaskKey(kind,extra)}catch(error){showToast(error.message||String(error),"warn",kind,()=>runAction(kind,extra));return}
     if(requestedMedia!==activeMedia)return;
     const data={...settings(),output_directory:outputDir,mediaId:activeMedia?.id,rows:serialize(),erasure:activeMedia?.erasure||null,bgm:bgm?.id,separated:!!activeMedia?.separated,...extra};
     if(["captions","test","voices","proxy","music_proxy","separate","strip","clone"].includes(kind))data.rows=[];
@@ -528,12 +563,17 @@ async function runAction(kind,extra={}){
         }
         if(kind==="preview"||kind==="retake"){
             if(kind==="retake"){player.pause();changed();seekTime(extra.cueStart||0)}
+            if(lastAudition)releaseMedia([lastAudition]);lastAudition=result;
             audition.src=result.url;audition.play();scheduleCuePlan(true);
         }
-        if(kind==="track"){applyMeasuredTiming(subtitles,result);activeMedia.track=track=result;narration.src=result.url;drawPeaks();syncSound();scheduleCuePlan(true);
+        if(kind==="track"){applyMeasuredTiming(subtitles,result);dropTrack(activeMedia);activeMedia.track=track=result;narration.src=result.url;drawPeaks();syncSound();scheduleCuePlan(true);
             if(extra.reviewStart!==undefined){
                 if(!isAiAudioMode)toggleAudioCompare();
                 seekTime(Math.max(0,extra.reviewStart-1));player.play().catch(()=>{});
+            }
+            if(result.overrun>0){
+                showToast("配音超出视频 "+result.overrun.toFixed(1)+" 秒，片尾会被截断。请提高语速、精简台词或选择按字幕时长对齐。","warn","track");
+                return;
             }
             const fast=result.fast||[],adjusted=result.adjusted?.length||0;
             const message=adjusted?"已按实测时长延长 "+adjusted+" 条字幕":"配音已就绪，可播放试听";
@@ -544,7 +584,11 @@ async function runAction(kind,extra={}){
         if(kind==="proxy"){activeMedia.proxy=result;player.src=result}
         if(kind==="music_proxy"&&bgm?.id===data.bgm){bgm.proxy=result;music.src=result;syncSound(true)}
         if(kind==="voices"){config.voices[config.edgeTts]={...config.voices[config.edgeTts],...result};voiceOptions();showToast("已刷新","success","voices")}
-        if(kind==="export"){closeExportModal();showToast("已导出："+result,"success")}
+        if(kind==="export"){
+            closeExportModal();
+            if(result.overrun)showToast("视频已导出，片尾有 "+result.overrun.toFixed(1)+" 秒配音超出视频长度。请提高语速或选择按字幕时长对齐后重新导出。","warn","export");
+            else showToast("已导出："+result,"success");
+        }
         if(kind==="separate"){activeMedia.muteBeforeSeparation=muteSource.checked;bgm=result;activeMedia.bgm=result;activeMedia.separated=true;separation.checked=true;muteSource.checked=true;setMusic();markDirty();showToast("已分离并载入伴奏，可播放试听或导出视频","success","separate")}
         if(kind==="strip")addMedia([result]);
         if(kind==="clone"){
@@ -676,7 +720,7 @@ function synthesizeChanged(){
 function invalidateOtherTracks(){
     for(const item of entries.values()){
         if(item===activeMedia)continue;
-        item.track=null;
+        dropTrack(item);
         item.editVersion=(item.editVersion||0)+1;
     }
 }
@@ -1164,7 +1208,8 @@ function bindControlSettings(){
         field.onkeydown=e=>{if(e.key==="Enter")field.blur()};
         $(field===visionKey?"clearVisionKey":"clearTtsKey").onclick=()=>{field.value="";writeKey(select,field,"")};
     }
-    document.querySelectorAll("#tabPanel-voice input,#voiceSelect").forEach(el=>el.addEventListener("change",()=>{
+    $("rateSlider").addEventListener("input",applyManualRate);
+    document.querySelectorAll("#tabPanel-voice input:not(#rateSlider),#voiceSelect").forEach(el=>el.addEventListener("change",()=>{
         if(![generate,muteSource,separation].includes(el))changed();else syncSound();
     }));
     for(const el of [modelField,endpoint]){
@@ -1175,12 +1220,30 @@ function bindControlSettings(){
         el.addEventListener("change",rememberVision);
     }
 }
+function cacheSize(n){
+    return n>=1024**3?(n/1024**3).toFixed(2)+" GB":(n/1024**2).toFixed(1)+" MB";
+}
+async function refreshCacheUsage(clear=false){
+    const btn=$("cacheClear"),label=$("cacheUsage");
+    if(btn.disabled)return;
+    btn.disabled=true;
+    try{
+        const stats=await (clear?api().clear_cache():api().cache_usage());
+        label.textContent=(clear?"已清理 "+cacheSize(stats.freed)+" · ":"")+"已用 "+cacheSize(stats.size)+" / 1 GB · 优先保留最近使用的配音"+(stats.skipped?"，部分文件正在使用":"");
+        if(clear)scheduleCuePlan(true);
+    }catch(e){label.textContent=e.message||"暂时无法读取缓存"}
+    finally{btn.disabled=false}
+}
+$("cacheClear").onclick=async()=>{
+    if(await studioConfirm({title:"清理配音缓存？",desc:"清理后，重新配音可能需要再次调用在线服务。不会删除项目、原片、已导出音频、音色或密钥。",okText:"清理缓存"}))refreshCacheUsage(true);
+};
 async function initializeWorkspace(){
     config=await api().bootstrap();studioTheme.restore(config.theme);config.savedKeys.forEach(p=>savedKeys.add(p));opts(visionSelect,Object.fromEntries(Object.keys(config.vision).map(x=>[x,x])));
     visionSelect.value=config.selectedVision;
     opts(ttsSelect,Object.fromEntries(config.tts.map(x=>[x,x])));ttsSelect.value=config.edgeTts;providerChanged();voiceOptions();
     for(const [i,v] of ["1080p","2160p","720p"].entries())resolution.options[i].value=v;
     resolution.add(new Option("原始分辨率","原始"));container.options[0].value="MP4";container.options[1].value="MOV";
+    if(config.voiceWarning)showToast("云端音色配置损坏，本次已跳过加载，原文件已保留。","warn");
     bindControlSettings();defaultSettings=settings();renderLibrary();drawPeaks();updateRuler();refreshCues();
     $("browseExport").onclick=async()=>{
         const chosen=await api().choose_directory();
@@ -1375,11 +1438,13 @@ function openNovel(){
     const close=d.querySelector("header button"),preview=button("试听",()=>start(true)),save=button("导出 MP3",()=>start(false)),stop=button("取消",()=>api().cancel_job(token));
     stop.hidden=true;
     function busy(on){for(const el of [input,load,range,voice,close,preview,save])el.disabled=on;stop.hidden=!on}
-    function start(short){
+    async function start(short){
         parse();const text=selected().trim();
         if(!text){input.focus();status.textContent="请先输入正文";return}
         audio.pause();audio.hidden=true;busy(true);status.textContent="准备合成…";
-        job("novel",id=>{token=id;return api().novel_audio(id,short?text.slice(0,120):text,{...tts,voice:voice.value},short)},result=>{
+        try{await waitForKey(tts.provider)}
+        catch{busy(false);status.textContent="密钥未能保存，请重新输入。";return}
+        job("novel",id=>{token=id;return api().novel_audio(id,short?text.slice(0,161):text,{...tts,voice:voice.value},short)},result=>{
             if(short){audio.src=result;audio.hidden=false;audio.play().catch(()=>{});status.textContent="试听已就绪"}
             else status.textContent="已保存至 "+result;
         },false,()=>{busy(false);token=null;count()});
@@ -1391,7 +1456,10 @@ function openNovel(){
 async function startUpdates(){
     const prefs=await api().update_ready(),badge=$("versionCheck");
     badge.textContent="v"+prefs.version;
-    if(prefs.novel&&!novelDraft)novelDraft=prefs.novel;
+    if(prefs.novel&&!novelDraft){
+        novelDraft=prefs.novel;
+        api().acknowledge_novel(prefs.digest).catch(()=>{});
+    }
     if(prefs.failed)showToast("更新失败，已恢复旧版本","warn","update",()=>check(true));
     let checking=false,showing=false,retryTimer,waiting;
     const idle=()=>!exitTasks().length&&!document.querySelector("dialog[open]")&&!draftInFlight;
@@ -1440,7 +1508,6 @@ async function startUpdates(){
         const install=button("立即更新",async()=>{
             if(exitTasks().length){msg.textContent="请等待当前任务完成后再更新";return}
             if(dirty&&!await saveProject(false)){msg.textContent="请先保存项目再更新";return}
-            if(novelDraft)await api().update_novel_draft(novelDraft);
             let cancelled=false;
             const cancel=()=>{cancelled=true;api().update_cancel();msg.textContent="正在取消…"};
             d.oncancel=e=>{e.preventDefault();cancel()};
@@ -1463,9 +1530,10 @@ async function startUpdates(){
                 while(!cancelled&&(exitTasks().length||draftInFlight))await new Promise(r=>setTimeout(r,500));
                 if(cancelled){d.close();return}
                 if(dirty&&!await saveProject(false)){msg.textContent="请先保存项目";return}
-                if(!await api().update_install())msg.textContent="请结束录音或后台任务后重试";
+                if(!await api().update_install(novelDraft))msg.textContent="请结束录音或后台任务后重试";
             }catch{msg.textContent="无法安装更新，请检查写入权限后重试"}
             finally{
+                api().update_discard().catch(()=>{});
                 clearInterval(timer);timer=null;bar.remove();d.oncancel=null;
                 close.onclick=later.onclick=()=>d.close();later.textContent="稍后提醒";
                 install.disabled=false;install.textContent="重试";

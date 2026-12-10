@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import webview
 import local_clone
+import cache_manager
 from caption_pipeline import CaptionControl
 import app as core
 from media_server import StudioServer
@@ -67,11 +68,17 @@ class Api(UpdateBridge):
         self._server, self._temp = server, Path(temp)
         self._media, self._jobs = {}, {}
         self._caption_controls = {}
+        self._workers = set()
+        self._maintenance = threading.Lock()
+        self._cache_timer = None
+        self._owned_temp = set()
+        self._released_temp = set()
         self._window = self._directory = None
         self._filename=""
         self._lock = threading.RLock()
         self._microphone = None
         self._mic_lock = threading.Lock()
+        self._audio_lock = threading.Lock()
         self._reading_lock = threading.Lock()
         self._reading_urls = {}
         self._workspace_shown = False
@@ -81,7 +88,16 @@ class Api(UpdateBridge):
         self._draft = core.tts_cache_root().parent / "自动保存.shenghua.json"
         self._key_db = self._draft.with_name("credentials.sqlite3")
         self._voices = self._draft.with_name("voices.json")
-        self._clones = json.loads(self._voices.read_text(encoding="utf8")) if self._voices.exists() else {}
+        self._voice_warning = False
+        try:
+            voices = json.loads(self._voices.read_text(encoding="utf8")) if self._voices.exists() else {}
+            if not isinstance(voices,dict) or not all(
+                    isinstance(v,dict) and isinstance(v.get("name"),str) for v in voices.values()):
+                raise ValueError()
+            self._clones = voices
+        except (ValueError,OSError):
+            self._clones = {}
+            self._voice_warning = True
 
     def minimize_window(self):
         self._window.minimize()
@@ -164,13 +180,75 @@ class Api(UpdateBridge):
             asset["poster"]=self._server.register(poster)
         return asset
 
+    def release_media(self, ids, urls):
+        # Revoke opaque loopback capabilities only. Never delete a user's file.
+        for key in ids:
+            self._media.pop(key,None)
+        for url in urls:
+            self._release_url(url)
+        self._clean_released()
+
+    def _release_url(self,url):
+        path=self._server.unregister(url)
+        if path:
+            with self._lock:
+                if path in self._owned_temp:
+                    self._released_temp.add(path)
+
+    def _clean_released(self):
+        with self._lock:
+            if self._jobs:
+                return
+            for path in self._released_temp.copy():
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+                self._released_temp.discard(path)
+                self._owned_temp.discard(path)
+
+    def cache_usage(self):
+        return cache_manager.maintain(core.tts_cache_root(),inspect=True)
+
+    def clear_cache(self):
+        return self._maintain_cache(True)
+
+    def _maintain_cache(self, manual=False):
+        with self._maintenance:
+            with self._lock:
+                if self._jobs or self._closing:
+                    if manual:
+                        raise ValueError("请等待当前任务完成后再清理。")
+                    return
+            return cache_manager.maintain(core.tts_cache_root(),clear=manual)
+
+    def _schedule_cache(self, delay=4):
+        def maintain():
+            try:
+                self._clean_released()
+                self._maintain_cache()
+            except (OSError,ValueError):
+                pass
+            finally:
+                with self._lock:
+                    if self._cache_timer is timer:
+                        self._schedule_cache(6*3600)
+        with self._lock:
+            if self._closing:
+                return
+            if self._cache_timer:
+                self._cache_timer.cancel()
+            timer=self._cache_timer=threading.Timer(delay,maintain)
+            timer.daemon=True
+            timer.start()
+
     def _event(self,event):
         if not self._closing:
             self._window.evaluate_js("window.studioEvent("+json.dumps(event,ensure_ascii=True,allow_nan=False)+")")
 
     def _job(self,kind,token,fn):
         cancel=threading.Event()
-        with self._lock:
+        with self._maintenance,self._lock:
             if self._closing:
                 return None
             self._jobs[token]=cancel
@@ -192,12 +270,18 @@ class Api(UpdateBridge):
             except core.RenderCancelled:
                 notify("cancelled",message="已取消")
             except Exception as exc:
-                notify("error",message=str(exc))
+                notify("error",message=core.safe_detail(exc))
             finally:
                 with self._lock:
+                    self._workers.discard(threading.current_thread())
                     self._jobs.pop(token,None)
                     self._caption_controls.pop(token,None)
-        threading.Thread(target=worker,daemon=True).start()
+                    if self._cache_timer and kind in ("preview","retake","track","export","novel","captions"):
+                        self._schedule_cache()
+        thread=threading.Thread(target=worker,daemon=True)
+        with self._lock:
+            self._workers.add(thread)
+            thread.start()
         return token
 
     def set_dirty(self,dirty):
@@ -246,7 +330,7 @@ class Api(UpdateBridge):
                 selected = provider
                 break
         selected = selected or next(iter(configured), next(iter(preferences), "本地离线"))
-        return dict(theme=theme, envVision=[p for p,d in core.AI_PROVIDER_DEFAULTS.items() if d["env"] and os.getenv(d["env"])], savedKeys=saved, selectedVision=selected, visionPreferences=preferences, vision=core.AI_PROVIDER_DEFAULTS,edgeTts=core.TTS_PROVIDER_EDGE,tts=list(core.TTS_PROVIDER_DEFAULTS),
+        return dict(theme=theme, voiceWarning=self._voice_warning, envVision=[p for p,d in core.AI_PROVIDER_DEFAULTS.items() if d["env"] and os.getenv(d["env"])], savedKeys=saved, selectedVision=selected, visionPreferences=preferences, vision=core.AI_PROVIDER_DEFAULTS,edgeTts=core.TTS_PROVIDER_EDGE,tts=list(core.TTS_PROVIDER_DEFAULTS),
                     voices={core.TTS_PROVIDER_EDGE:VOICE,core.TTS_PROVIDER_QWEN:{
                         **core.QWEN_TTS_VOICES,**{info["name"]:k for k,info in self._clones.items()}},
                         core.TTS_PROVIDER_OPENAI:core.OPENAI_TTS_VOICES,core.TTS_PROVIDER_CLONE:local_clone.voices(),core.TTS_PROVIDER_LOCAL:{"中文旁白 · 中英双语":"melo-zh-en"}},
@@ -279,6 +363,8 @@ class Api(UpdateBridge):
         protected = self._protect_key(value.encode("utf8")) if value else None
         with self._lock, closing(sqlite3.connect(self._key_db)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS credentials(provider TEXT PRIMARY KEY, secret BLOB NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS approved_gateways(provider TEXT PRIMARY KEY, origin TEXT NOT NULL)")
+            db.execute("DELETE FROM approved_gateways WHERE provider=?", (provider,))
             if protected is None:
                 db.execute("DELETE FROM credentials WHERE provider = ?", (provider,))
             else:
@@ -302,16 +388,66 @@ class Api(UpdateBridge):
                 for name in (provider, alternate):
                     row = db.execute("SELECT secret FROM credentials WHERE provider = ?", (name,)).fetchone()
                     if row:
-                        return self._protect_key(row[0], decrypt=True).decode("utf8")
+                        try:
+                            return self._protect_key(row[0], decrypt=True).decode("utf8")
+                        except Exception:
+                            raise ValueError("无法解密已保存的密钥，请在本机重新输入。") from None
         return os.getenv(defaults["env"],"")
 
     def _vision(self,s):
-        p=s["provider"]
-        d=core.AI_PROVIDER_DEFAULTS[p]
-        return core.AIProviderConfig(p,self._key(p,d) or ("local" if p=="本地视觉模型" else ""),
-                                     s.get("base_url") or d["base_url"],s.get("model") or d["model"])
+        provider = s["provider"]
+        defaults = core.AI_PROVIDER_DEFAULTS[provider]
+        base = (s.get("base_url") or defaults["base_url"]).strip()
+        if base:
+            origin = core.api_origin(base)
+            official = core.api_origin(defaults["base_url"]) if defaults["base_url"] else ""
+            local = provider == "本地视觉模型" and urlsplit(origin).hostname in {"localhost","::1","127.0.0.1"}
+            if origin != official and not local:
+                self._approve_gateway(provider, origin)
+        key = self._key(provider,defaults) or ("local" if provider=="本地视觉模型" else "")
+        return core.AIProviderConfig(provider,key,base,s.get("model") or defaults["model"])
+
+    def _approve_gateway(self, provider, origin):
+        # Saved preferences from older projects are not evidence of consent.
+        with self._lock, closing(sqlite3.connect(self._key_db)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS approved_gateways(provider TEXT PRIMARY KEY, origin TEXT NOT NULL)")
+            if db.execute("SELECT 1 FROM approved_gateways WHERE provider=? AND origin=?",
+                          (provider,origin)).fetchone():
+                return
+        if not self._window.create_confirmation_dialog("确认自定义接口",
+                f"{provider} 将向以下地址发送密钥和请求内容：\n\n{origin}\n\n"
+                "请只授权你信任的服务。是否允许并在本机记住此地址？"):
+            raise ValueError("已取消，未向自定义接口发送请求。")
+        with self._lock, closing(sqlite3.connect(self._key_db)) as db, db:
+            db.execute("INSERT OR REPLACE INTO approved_gateways VALUES (?,?)", (provider,origin))
+
+    def stream_chat(self,token,ai,history,question,script=""):
+        import time
+        stop=core.ChatStop()
+        with self._lock:
+            if token in self._jobs or self._closing:
+                raise ValueError("无法启动对话。")
+            self._jobs[token]=stop
+        buffer=[]
+        last=0
+        def emit(part):
+            nonlocal last
+            buffer.append(part)
+            if not stop.is_set() and time.monotonic()-last>=.045:
+                payload=json.dumps([token,"".join(buffer)],ensure_ascii=True)
+                self._window.evaluate_js("window.chatDelta(..."+payload+")")
+                buffer.clear()
+                last=time.monotonic()
+        try:
+            return self._chat(ai,history,question,script,emit,stop)
+        finally:
+            with self._lock:
+                self._jobs.pop(token,None)
 
     def chat(self, ai, history, question, script=""):
+        return self._chat(ai,history,question,script)
+
+    def _chat(self, ai, history, question, script, emit=None, stop=None):
         cfg = self._vision(ai)
         if not cfg.enabled:
             raise ValueError("请先在「AI 引擎」选择大模型服务并填写模型名称。")
@@ -326,6 +462,10 @@ class Api(UpdateBridge):
             question = "当前脚本摘录：\n" + script[:6000] + "\n\n用户提问：\n" + question
         messages.append({"role": "user", "content": question})
         try:
+            if stop and stop.is_set():
+                raise core.RenderCancelled("已停止生成。")
+            if emit:
+                return core.api_chat_completion(cfg,messages,on_delta=emit,stop=stop)
             return core.api_chat_completion(cfg, messages)
         except RuntimeError as error:
             detail = str(error)
@@ -347,7 +487,12 @@ class Api(UpdateBridge):
                 target = self._target(".wav")
                 offline_voice.synthesize(text, target)
                 self._reading_urls[text] = self._server.register(target)
-            return self._reading_urls[text]
+            url=self._reading_urls.pop(text)
+            self._reading_urls[text]=url
+            if len(self._reading_urls)>16:
+                self._release_url(self._reading_urls.pop(next(iter(self._reading_urls))))
+                self._clean_released()
+            return url
 
     def _providers(self,s):
         provider = s.get("provider") or core.TTS_PROVIDER_EDGE
@@ -364,6 +509,8 @@ class Api(UpdateBridge):
             voice = voice or core.MALE_VOICE
         else:
             clone = self._clones.get(voice, {}) if provider == core.TTS_PROVIDER_QWEN else {}
+            if clone:
+                core.aliyun_origin(clone["base"])
             return [core.TTSProviderConfig(provider, voice, self._key(provider, defaults),
                                            clone.get("base", defaults["base_url"]),
                                            clone.get("model", defaults["model"]))]
@@ -413,7 +560,8 @@ class Api(UpdateBridge):
                 audio = bytearray()
                 limit = rate * 30 * 2
                 def capture(data, frames, timestamp, status):
-                    audio.extend(bytes(data)[:limit-len(audio)])
+                    with self._audio_lock:
+                        audio.extend(bytes(data)[:limit-len(audio)])
                     if len(audio) >= limit:
                         raise sd.CallbackStop
                 stream = sd.RawInputStream(device=device, samplerate=rate, channels=1,
@@ -431,7 +579,8 @@ class Api(UpdateBridge):
         with self._mic_lock:
             if not self._microphone:
                 return 0
-            block = self._microphone[1][-4096:]
+            with self._audio_lock:
+                block = self._microphone[1][-4096:]
         return min(1, max((abs(n) for n in array("h", block)), default=0)/32768)
 
     def sample_preview(self, sample_id):
@@ -503,7 +652,7 @@ class Api(UpdateBridge):
                  **{k:data[k] for k in ("tts","ai","audio","subtitles","studio")})
         out["media_erasure"]={str(self._path(i,"video")):setting for i,setting in data.get("eraseByMedia",{}).items() if i in data["media"]}
         out["media_music"]={str(self._path(i,"video")):{"path":str(self._path(m["bgm"],"bgm")),"separated":bool(m.get("separated"))} for i,m in data.get("musicByMedia",{}).items() if m.get("bgm")}
-        out["ai"]={k:out["ai"].get(k,"") for k in ("provider","model","base_url")}
+        out["ai"]={k:out["ai"].get(k,"") for k in ("provider","model")}
         out["tts"]={k:v for k,v in out["tts"].items() if k in ("provider","voice","rate","volume","pitch")}
         target=self._draft if draft else next(iter(self._dialog(webview.FileDialog.SAVE,PROJECT_SAVE,name="画外声.offvox.json")),None)
         if target:
@@ -528,6 +677,11 @@ class Api(UpdateBridge):
             doc=json.loads(path.read_text(encoding="utf-8-sig"))
             if int(doc.get("schema_version",1))>core.PROJECT_SCHEMA_VERSION:
                 raise ValueError("项目版本较新，请升级客户端。")
+            ai = doc.get("ai")
+            if isinstance(ai,dict):
+                doc["ai"] = {k:ai[k] for k in ("provider","model") if isinstance(ai.get(k),str)}
+            else:
+                doc["ai"] = {}
             entries=dict(doc.get("media",{}))
             if doc.get("video"):
                 entries[doc["video"]]=doc.get("cues",[])
@@ -546,7 +700,10 @@ class Api(UpdateBridge):
         return self._job("open",token,load)
 
     def _target(self,suffix):
-        return self._temp/(uuid.uuid4().hex+suffix)
+        path=self._temp/(uuid.uuid4().hex+suffix)
+        with self._lock:
+            self._owned_temp.add(path)
+        return path
 
     def novel_text(self):
         paths = self._dialog(webview.FileDialog.OPEN, ("小说文本 (*.txt)",))
@@ -595,18 +752,26 @@ class Api(UpdateBridge):
             if not chunks:
                 raise ValueError("没有可朗读的正文。")
             if preview:
-                chunks = ["\n".join(text.splitlines())[:120]]
+                excerpt = chunks[0][:120]
+                if len(chunks[0]) > 120:
+                    cut = max(excerpt.rfind(c) for c in "。！？；，.!? ")
+                    if cut >= 0:
+                        excerpt = excerpt[:cut+1]
+                chunks = [excerpt]
             providers = self._providers(tts)
             manifest = folder/"parts.txt"
-            with manifest.open("w",encoding="ascii") as listing:
-                for i,part in enumerate(chunks):
-                    progress(f"合成第 {i+1}/{len(chunks)} 段",95*i/len(chunks))
-                    paths = asyncio.run(core.synthesize_cues([core.Cue(0,60,part)],tts["voice"],folder,FF,
-                        allow_overflow=True,providers=providers,cancelled=cancel.is_set,
+            with asyncio.Runner() as runner, manifest.open("w",encoding="ascii") as listing:
+                for start in range(0,len(chunks),12):
+                    batch=chunks[start:start+12]
+                    progress(f"合成第 {start+1} 至 {start+len(batch)} 段，共 {len(chunks)} 段",95*start/len(chunks))
+                    paths=runner.run(core.synthesize_cues([core.Cue(0,60,part) for part in batch],
+                        tts["voice"],folder,FF,allow_overflow=True,providers=providers,cancelled=cancel.is_set,
                         **{k:tts[k] for k in ("rate","volume","pitch")}))
-                    core.run([FF,"-v","error","-y","-i",str(paths[0]),"-ar","24000","-ac","1",
-                              "-af","apad=pad_dur=0.24",str(folder/f"{i}.wav")])
-                    listing.write(f"file '{i}.wav'\n")
+                    for i,path in enumerate(paths,start):
+                        progress(f"整理第 {i+1}/{len(chunks)} 段",95*(i+1)/len(chunks))
+                        core.run([FF,"-v","error","-y","-i",str(path),"-ar","24000","-ac","1",
+                                  "-af","apad=pad_dur=0.24",str(folder/f"{i}.wav")])
+                        listing.write(f"file '{i}.wav'\n")
             progress("正在保存音频",97)
             tmp=target.with_name(uuid.uuid4().hex+".mp3")
             try:
@@ -670,15 +835,7 @@ class Api(UpdateBridge):
                 if preview:
                     target = self._target(".mp4")
                 else:
-                    chosen = self._dialog(webview.FileDialog.SAVE, ("MP4 视频 (*.mp4)",),
-                                          name=video.stem+"_已擦除画面字幕.mp4")
-                    if not chosen:
-                        raise core.RenderCancelled()
-                    target = chosen[0]
-                    if target.suffix.lower() != ".mp4":
-                        raise ValueError("请选择 .mp4 格式的输出文件。")
-                    if any(target.resolve() == path.resolve() for path, _ in self._media.values()):
-                        raise ValueError("请另存为新文件，避免覆盖项目中的素材。")
+                    target = data["_output"]
                 with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as out:
                     partial = Path(out.name)
                 try:
@@ -693,24 +850,18 @@ class Api(UpdateBridge):
                     partial.unlink(missing_ok=True)
                 return self._server.register(target) if preview else self._video(target)
             if kind=="strip":
-                path=next(iter(self._dialog(webview.FileDialog.SAVE,VIDEO,name=video.stem+"_无内封字幕"+video.suffix)),None)
-                if not path or path.resolve()==video.resolve():
-                    raise ValueError("请选择新的输出文件。")
+                path=data["_output"]
                 core.strip_subtitle_streams(FF,video,path)
                 return self._video(path)
             if kind=="separate":
-                if not core.media_has_audio(FF,video):
-                    raise ValueError("原视频无音轨，无需分离。")
                 wav=folder/"source.wav"
                 core.run([FF,"-i",str(video),"-vn","-ac","2","-ar","44100",str(wav)])
                 from source_separation import extract_accompaniment
                 accompaniment = folder / "accompaniment.wav"
                 extract_accompaniment(wav, accompaniment, progress)
-                target=next(iter(self._dialog(webview.FileDialog.SAVE,("音频 (*.wav)",),name=video.stem+"_伴奏.wav")),None)
-                if not target:
+                target=data["_output"]
+                if cancel.is_set():
                     raise core.RenderCancelled()
-                if target.resolve() == video.resolve():
-                    raise ValueError("请选择与原视频不同的输出文件。")
                 shutil.copyfile(accompaniment,target)
                 return self._asset(target,"bgm")
             if kind=="clone":
@@ -721,7 +872,7 @@ class Api(UpdateBridge):
                     wav=folder/"reference.wav"
                     core.run([FF,"-y","-i",str(self._path(data["sampleId"],"sample")),"-t","31","-ac","1","-ar","24000","-c:a","pcm_s16le",str(wav)])
                     local_clone.reference(wav)
-                    local_clone.install(progress)
+                    local_clone.install(progress,cancelled=cancel.is_set)
                     voice,label=local_clone.save_profile(wav,text,data["name"])
                     return dict(voice=voice,name=label,provider=core.TTS_PROVIDER_CLONE)
                 if data.get("mode")!="cloud":
@@ -740,10 +891,10 @@ class Api(UpdateBridge):
                 if kind in ("preview","retake"):
                     shutil.copyfile(paths[0],target)
                 else:
-                    core.build_tts_audio(FF,timing["duration"],cues,paths,target,sequentialize=data["studio"]["natural"])
+                    overrun=core.build_tts_audio(FF,timing["duration"],cues,paths,target,sequentialize=data["studio"]["natural"],cancelled=cancel.is_set)
                 asset=self._asset(target,"track")
                 if kind=="track":
-                    asset.update(adjusted=timing.get("adjusted",[]),fast=timing.get("fast",[]))
+                    asset.update(adjusted=timing.get("adjusted",[]),fast=timing.get("fast",[]),overrun=overrun)
                     import array,subprocess
                     audio=subprocess.check_output([FF,"-v","error","-i",str(target),"-ac","1","-ar","200","-f","s16le","-"],creationflags=core.NO_CONSOLE)
                     samples=array.array("h",audio)
@@ -755,8 +906,28 @@ class Api(UpdateBridge):
                 options=data["studio"]
                 audio,styles=data["audio"],data["subtitles"]
                 notes=[core.Cue(c.start,c.end,r["note"]) for c,r in zip(cues,rows) if r.get("note")]
-                return str(core.render(video,cues,notes,target,progress,auto_ends=auto_ends,erasure=data.get("erasure"),subtitle_size=styles["size"],annotation_size=styles["annotation_size"],subtitle_position=tuple(styles.get("position",[.5,.92])),burn_subtitles=styles["burn"],mute_original_audio=audio["mute_original"],separated_music=bool(data.get("separated") and data.get("bgm")),background_music=self._path(data["bgm"],"bgm") if data.get("bgm") else None,background_volume=audio["background_volume"],progress_percent=lambda v:progress("",v*100),voice_id=tts["voice"],tts_rate=args["rate"],tts_volume=args["volume"],tts_pitch=args["pitch"],tts_providers=configs,generate_voiceover=audio["generate_voiceover"],cancelled=cancel.is_set,resolution=options["resolution"],natural=options["natural"],duck=options["duck"],backdrop=options["backdrop"]))
+                overruns = []
+                output = str(core.render(video,cues,notes,target,progress,on_overrun=overruns.append,auto_ends=auto_ends,erasure=data.get("erasure"),subtitle_size=styles["size"],annotation_size=styles["annotation_size"],subtitle_position=tuple(styles.get("position",[.5,.92])),burn_subtitles=styles["burn"],mute_original_audio=audio["mute_original"],separated_music=bool(data.get("separated") and data.get("bgm")),background_music=self._path(data["bgm"],"bgm") if data.get("bgm") else None,background_volume=audio["background_volume"],progress_percent=lambda v:progress("",v*100),voice_id=tts["voice"],tts_rate=args["rate"],tts_volume=args["volume"],tts_pitch=args["pitch"],tts_providers=configs,generate_voiceover=audio["generate_voiceover"],cancelled=cancel.is_set,resolution=options["resolution"],natural=options["natural"],duck=options["duck"],backdrop=options["backdrop"]))
+                return {"path":output,"overrun":overruns[0]} if overruns else output
             raise ValueError("未知任务")
+        if kind in ("strip","erase_video","separate"):
+            video = self._path(data["mediaId"],"video")
+            if kind == "separate" and not core.media_has_audio(FF,video):
+                raise ValueError("原视频无音轨，无需分离。")
+            label,extension,types = {
+                "strip":("_无内封字幕",video.suffix,VIDEO),
+                "erase_video":("_已擦除画面字幕",".mp4",("MP4 视频 (*.mp4)",)),
+                "separate":("_伴奏",".wav",("音频 (*.wav)",)),
+            }[kind]
+            choice=self._dialog(webview.FileDialog.SAVE,types,name=video.stem+label+extension)
+            if not choice:
+                return None
+            target=choice[0]
+            if target.suffix.lower()!=extension.lower():
+                raise ValueError(f"请另存为 {extension} 格式。")
+            if any(target.resolve()==p.resolve() for p,_ in self._media.values()):
+                raise ValueError("请选择与素材不同的输出文件。")
+            data["_output"]=target
         if kind=="export":
             ext=".mov" if data["studio"]["container"]=="MOV" else ".mp4"
             video=self._path(data["mediaId"],"video")
@@ -780,17 +951,18 @@ class Api(UpdateBridge):
         key=self._key(provider,core.TTS_PROVIDER_DEFAULTS[provider])
         if not key:
             raise ValueError("请配置阿里云 API Key。")
-        origin=urlsplit(os.getenv("DASHSCOPE_BASE_URL") or (data["ai"]["base_url"] if data["ai"]["provider"]=="Qwen API" else "") or core.TTS_PROVIDER_DEFAULTS[provider]["base_url"])
-        if origin.scheme!="https" or not (origin.hostname or "").endswith((".aliyuncs.com",".aliyun.com")):
-            raise ValueError("请使用阿里云工作空间地址。")
+        if self._voice_warning:
+            raise ValueError("云端音色配置损坏，请先备份并修复 voices.json，避免覆盖原有记录。")
+        base = core.aliyun_origin(os.getenv("DASHSCOPE_BASE_URL") or
+            (data["ai"]["base_url"] if data["ai"]["provider"]=="Qwen API" else "")
+            or core.TTS_PROVIDER_DEFAULTS[provider]["base_url"])
         wav=folder/"reference.wav"
         core.run([FF,"-i",str(self._path(data["sampleId"],"sample")),"-t","30","-ac","1","-ar","24000",str(wav)])
-        base="https://"+origin.netloc
         model="qwen-audio-3.1-tts-plus"
         payload={"model":"voice-enrollment","input":{"action":"create_voice","target_model":model,"prefix":"shenghua","audio":"data:audio/wav;base64,"+base64.b64encode(wav.read_bytes()).decode()}}
         req=urllib.request.Request(base+"/api/v1/services/audio/tts/customization",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+key})
-        with urllib.request.urlopen(req,timeout=120) as res:
-            voice=json.load(res)["output"]["voice_id"]
+        with core.api_open(req,timeout=120) as res:
+            voice=json.loads(core.read_limited(res,1024*1024))["output"]["voice_id"]
         with self._lock:
             self._clones[voice]={"name":data["name"].strip()+" · "+voice[-6:],"model":model,"base":base}
             atomic_json(self._voices,self._clones)
@@ -809,6 +981,7 @@ def main():
         api=Api(server,folder)
         win=webview.create_window("画外声 · AI 视频配音工作台",server.base+"index.html",js_api=api,confirm_close=False,hidden=True,frameless=True,easy_drag=False,width=1480,height=900,min_size=(1080,680),background_color="#09090b")
         api._window=win
+        api._schedule_cache()
         win.events.closing += api._on_window_closing
         def sync_window_button():
             maximized = str(win.native.WindowState) == "Maximized"
@@ -841,11 +1014,31 @@ def main():
             sample_zone.on("drop",DOMEventHandler(dropped_sample,prevent_default=True,stop_propagation=True))
         win.events.loaded += enable_drop
         try:
+            def show_if_stalled():
+                if api._workspace_shown or api._closing:
+                    return
+                try:
+                    win.show()
+                    win.evaluate_js("const retry=document.getElementById('retryStartup');if(retry)retry.hidden=false;")
+                except Exception:
+                    pass
+            watchdog=threading.Timer(15,show_if_stalled)
+            watchdog.daemon=True
+            watchdog.start()
             webview.start(gui="edgechromium")
         finally:
+            watchdog.cancel()
             api._closing=True
-            for event in list(api._jobs.values()):
-                event.set()
+            if api._cache_timer:
+                api._cache_timer.cancel()
+            with api._lock:
+                for event in api._jobs.values():
+                    event.set()
+                workers=list(api._workers)
+            import time
+            until=time.monotonic()+3
+            for worker in workers:
+                worker.join(max(0,until-time.monotonic()))
             try:
                 api.finish_microphone(discard=True)
             finally:

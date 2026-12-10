@@ -120,6 +120,55 @@ class WebStudioTests(unittest.TestCase):
         self.assertTrue(app.media_has_audio(FF,target))
         self.assertAlmostEqual(app.media_duration(FF,target),2,delta=.1)
 
+    def test_manual_rate_survives_short_slot_retake_track_and_export(self):
+        import array
+        import offline_voice
+        source = self.root / "rate.mp4"
+        app.run([FF, "-f", "lavfi", "-i", "color=s=160x90:r=10", "-t", "10", str(source)])
+        asset = self.api._video(source)
+        sample = self.root / "sample.wav"
+        offline_voice.synthesize("欢迎使用画外声。", sample)
+        audio = sample.read_bytes()
+        tts = dict(provider=app.TTS_PROVIDER_LOCAL, voice="melo-zh-en", volume="+0%", pitch="+0Hz")
+        data = dict(mediaId=asset["id"], rows=[dict(start=0, end=.45, text="欢迎使用画外声。")],
+                    tts=tts, studio=dict(natural=True, container="MP4", resolution="原始", backdrop=True, duck=False),
+                    audio=dict(generate_voiceover=True, mute_original=True, background_volume=0),
+                    subtitles=dict(burn=True, size=42, annotation_size=30))
+
+        def audible_end(path):
+            pcm = subprocess.check_output([FF,"-v","error","-i",str(path),"-ac","1","-ar","8000",
+                                           "-f","s16le","-"],creationflags=app.NO_CONSOLE)
+            samples = array.array("h",pcm)
+            return max(i for i,x in enumerate(samples) if abs(x)>180)/8000
+
+        def listen(kind):
+            result=self.run_job(kind,data)
+            return audible_end(self.api._path(result["id"],"track"))
+
+        with patch.object(offline_voice,"synthesize",side_effect=lambda text,path:path.write_bytes(audio)), \
+             patch.object(app,"tts_cache_root",return_value=self.root/"rate-cache"):
+            durations=[]
+            for rate in ("-30%","+30%"):
+                tts["rate"]=rate
+                self.assertEqual(self.api.cue_plan(data),[False])
+                single=listen("retake")
+                self.assertEqual(self.api.cue_plan(data),[True])
+                track=listen("track")
+                output=self.root/("film"+rate+".mp4")
+                with patch.object(self.api,"_dialog",return_value=[output]):
+                    self.run_job("export",data)
+                exported=audible_end(output)
+                self.assertAlmostEqual(single,track,delta=.10)
+                self.assertAlmostEqual(track,exported,delta=.10)
+                durations.append(exported)
+            self.assertGreater(durations[0],durations[1]*1.5)
+            data["studio"]["natural"]=False
+            self.assertLess(listen("track"),.56)
+            data["studio"]["natural"]=True
+            tts.update(rate="-50%",pitch="+20Hz")
+            data["rows"][0].update(start=9.55,end=10)
+            self.assertGreater(self.run_job("track",data)["overrun"],.1)
+
     def test_music_only_export_follows_source_directory(self):
         source_dir = self.root / "素材"
         source_dir.mkdir()
@@ -188,7 +237,7 @@ class WebStudioTests(unittest.TestCase):
         app.run([FF,"-f","lavfi","-i","sine=frequency=300:duration=2.2",str(wav)])
         sample=self.api._asset(wav,"sample")
         self.api._voices=self.root/"cloud-voices.json"
-        with patch.object(self.api,"_key",return_value="test-only"),patch("urllib.request.urlopen",return_value=io.BytesIO(b'{"output":{"voice_id":"test-voice"}}')) as remote:
+        with patch.object(self.api,"_key",return_value="test-only"),patch("app.api_open",return_value=io.BytesIO(b'{"output":{"voice_id":"test-voice"}}')) as remote:
             result=self.run_job("clone",dict(sampleId=sample["id"],mode="cloud",name="cloud",ai={"provider":"Qwen API","base_url":"https://dashscope.aliyuncs.com"}))
         self.assertEqual(result["provider"],app.TTS_PROVIDER_QWEN)
         self.assertEqual(json.loads(remote.call_args.args[0].data)["model"],"voice-enrollment")
@@ -203,7 +252,7 @@ class WebStudioTests(unittest.TestCase):
         wav=self.root/"reference.wav"
         offline_voice.synthesize(text,wav)
         sample=self.api._asset(wav,"sample")
-        with patch.object(local_clone,"user_root",return_value=self.root/"test-profile"),patch.object(local_clone,"model_dir",return_value=model),patch("urllib.request.urlopen",side_effect=AssertionError("unexpected network access")),patch.object(app,"tts_cache_root",return_value=self.root/"cache"):
+        with patch.object(local_clone,"user_root",return_value=self.root/"test-profile"),patch.object(local_clone,"model_dir",return_value=model),patch("app.api_open",side_effect=AssertionError("unexpected network access")),patch.object(app,"tts_cache_root",return_value=self.root/"cache"):
             result=self.run_job("clone",dict(mode="local",name="demo",sampleId=sample["id"],transcript=text))
             self.assertIn(result["voice"],Api(self.server,self.root).bootstrap()["voices"][app.TTS_PROVIDER_CLONE].values())
             data=dict(tts=dict(provider=result["provider"],voice=result["voice"],rate="+0%",volume="+0%",pitch="+0Hz"),rows=[dict(start=0,end=3,text="这是一段新的测试旁白。")],studio=dict(natural=False,container="MP4",resolution="原始",backdrop=True,duck=False),audio=dict(generate_voiceover=True,mute_original=True,background_volume=0),subtitles=dict(burn=True,size=42,annotation_size=30))

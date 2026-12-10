@@ -123,15 +123,47 @@ function refreshChatContext(){
     const pill=$("chatScript"),attached=pill.getAttribute("aria-pressed")==="true";
     pill.querySelector("span").textContent=attached?"已附当前字幕 · "+chatContext().script.length+"/6000字":"附上当前字幕";
 }
+let liveChat=null;
+window.chatDelta=(token,text)=>{
+    const job=liveChat;
+    if(!job || job.token!==token || !text)return;
+    const scroll=$("chatScroll"),follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<72;
+    if(!job.row){
+        job.thinking.remove();
+        job.row=document.createElement("article");
+        job.row.className="assistant";
+        job.p=document.createElement("p");
+        job.row.append($("chatAvatarTemplate").content.cloneNode(true),job.p);
+        $("chatLog").append(job.row);
+    }
+    job.p.append(document.createTextNode(text));
+    if(follow)scroll.scrollTop=scroll.scrollHeight;
+};
+function stopChat(){
+    const job=liveChat;
+    if(!job)return;
+    liveChat=null;chatVersion++;chatBusy=false;
+    api().cancel_job(job.token).catch(()=>{});
+    job.thinking.remove();
+    if(job.row){
+        const partial=job.p.textContent;
+        job.row.remove();addMessage("assistant",partial);chatInput.value="";
+    }else job.userRow.remove();
+    $("chatStatus").textContent="已停止生成";
+    syncCompose();chatInput.focus();
+}
 function syncCompose(){
     if(exitDialog.open)queueMicrotask(refreshExitDialog);
     chatInput.disabled=chatBusy;
+    $("chatSend").hidden=chatBusy;
+    $("chatStop").hidden=!chatBusy;
     $("chatSend").disabled=chatBusy||!chatInput.value.trim();
     $("chatWelcome").hidden=$("chatLog").childElementCount>0;
     resizeChatInput();refreshChatContext();
 }
 function clearChatSession(){
-    chatVersion++;chatHistory=[];chatBusy=false;stopReading();
+    if(liveChat)api().cancel_job(liveChat.token).catch(()=>{});
+    liveChat=null;chatVersion++;chatHistory=[];chatBusy=false;stopReading();
     $("chatLog").replaceChildren();chatInput.value="";$("chatScript").setAttribute("aria-pressed","false");
     $("chatStatus").textContent="";chatPanel.querySelector(".inline-feedback").replaceChildren();
     syncCompose();
@@ -284,20 +316,24 @@ async function sendChat(){
     const thinking=document.createElement("div");thinking.className="chat-thinking";
     thinking.setAttribute("role","status");thinking.setAttribute("aria-label","正在生成回复");
     thinking.innerHTML="<i></i><i></i><i></i>";$("chatLog").append(thinking);
+    const job=liveChat={token:crypto.randomUUID(),thinking,userRow};
     $("chatStatus").textContent="";syncCompose();thinking.scrollIntoView({block:"nearest"});
     try{
-        await keyWrites;
-        const reply=await api().chat(ai,chatHistory.slice(-12),question,script);
+        await waitForKey(ai.provider);
+        if(version!==chatVersion)return;
+        const reply=await api().stream_chat(job.token,ai,chatHistory.slice(-12),question,script);
         if(version!==chatVersion)return;
         if(serviceAtStart===serviceRevision){chatConnected=true;updateServiceStatus()}
         chatHistory.push({role:"user",content:question},{role:"assistant",content:reply});
-        thinking.remove();addMessage("assistant",reply);chatInput.value="";
+        job.row?.remove();thinking.remove();addMessage("assistant",reply);chatInput.value="";
     }catch(error){
+        if(version!==chatVersion)return;
         if(serviceAtStart===serviceRevision){chatConnected=false;if(visionResult==="视觉已验证")visionResult="";updateServiceStatus()}
-        if(version===chatVersion){userRow.remove();$("chatStatus").textContent=error.message||String(error)}
+        if(!job.row)userRow.remove();
+        $("chatStatus").textContent=error.message||String(error);
     }finally{
         if(version===chatVersion){
-            thinking.remove();chatBusy=false;syncCompose();
+            liveChat=null;thinking.remove();chatBusy=false;syncCompose();
             if(chatPanel.contains(document.activeElement))chatInput.focus();
         }
     }
@@ -337,6 +373,7 @@ for(const button of chatPanel.querySelectorAll("[data-prompt]"))button.onclick=(
     if(chatBusy)return;
     chatInput.value=button.dataset.prompt;syncCompose();sendChat();
 };
+$("chatStop").onclick=stopChat;
 $("chatSend").onclick=sendChat;chatInput.addEventListener("input",syncCompose);
 document.addEventListener("keydown",e=>{
     if(chatPanel.open && e.key==="Escape" && !e.isComposing && !document.querySelector(".studio-dialog:modal")){

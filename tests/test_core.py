@@ -127,7 +127,7 @@ class TtsCacheTests(unittest.IsolatedAsyncioTestCase):
             def __exit__(self, *_args):
                 return False
 
-            def read(self):
+            def read(self, size=-1):
                 return response_body
 
         config = app.TTSProviderConfig(
@@ -139,7 +139,7 @@ class TtsCacheTests(unittest.IsolatedAsyncioTestCase):
         )
         with tempfile.TemporaryDirectory() as name:
             target = Path(name) / "audio.bin"
-            with mock.patch.object(app.urllib.request, "urlopen", return_value=FakeResponse()):
+            with mock.patch.object(app, "api_open", return_value=FakeResponse()):
                 app.synthesize_cloud_tts(config, "测试", target, rate="+0%", volume="+0%", pitch="+0Hz")
             self.assertEqual(target.read_bytes(), audio)
 
@@ -155,7 +155,7 @@ class TtsCacheTests(unittest.IsolatedAsyncioTestCase):
             def __exit__(self, *_args):
                 return False
 
-            def read(self):
+            def read(self, size=-1):
                 return b"o" * 2048
 
         def fake_urlopen(request, **_kwargs):
@@ -172,7 +172,7 @@ class TtsCacheTests(unittest.IsolatedAsyncioTestCase):
         )
         with tempfile.TemporaryDirectory() as name:
             target = Path(name) / "audio.mp3"
-            with mock.patch.object(app.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with mock.patch.object(app, "api_open", side_effect=fake_urlopen):
                 app.synthesize_cloud_tts(config, "测试", target, rate="+10%", volume="+0%", pitch="+0Hz")
             self.assertGreater(target.stat().st_size, 1024)
         self.assertEqual(captured["url"], "https://api.openai.com/v1/audio/speech")
@@ -299,17 +299,17 @@ class AIProviderTests(unittest.TestCase):
         config = app.AIProviderConfig("DeepSeek API","test","https://api.deepseek.com","deepseek-flash")
         success = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
         progress = []
-        with mock.patch("urllib.request.urlopen", side_effect=[TimeoutError(),success]) as send:
+        with mock.patch("app.api_open", side_effect=[TimeoutError(),success]) as send:
             self.assertEqual(app.api_chat_completion(config,[],caption_progress=progress.append),"ok")
             self.assertEqual(send.call_count,2)
             self.assertEqual(json.loads(send.call_args.args[0].data)["thinking"]["type"],"disabled")
             self.assertEqual(len([msg for msg in progress if msg]),1)
-        with mock.patch("time.sleep"), mock.patch("urllib.request.urlopen",side_effect=urllib.error.URLError(TimeoutError())) as send:
+        with mock.patch("time.sleep"), mock.patch("app.api_open",side_effect=urllib.error.URLError(TimeoutError())) as send:
             with self.assertRaisesRegex(RuntimeError,"重试后仍无响应"):
                 app.api_chat_completion(config,[],caption_progress=progress.append)
             self.assertEqual(send.call_count,4)
         denied = urllib.error.HTTPError(config.base_url,401,"unauthorized",{},io.BytesIO(b"denied"))
-        with mock.patch("urllib.request.urlopen",side_effect=denied) as send:
+        with mock.patch("app.api_open",side_effect=denied) as send:
             with self.assertRaisesRegex(RuntimeError,"401"):
                 app.api_chat_completion(config,[],caption_progress=progress.append)
             self.assertEqual(send.call_count,1)

@@ -1,6 +1,8 @@
-import py_compile, zipfile, rjsmin, rcssmin
+import zipfile, rjsmin, rcssmin
 from pathlib import Path
-py_compile.compile("vsr_worker.py","build/vsr_worker.pyc","vsr_worker.py",doraise=True)
+# Run in the external engine's Python, independent of the build interpreter's bytecode.
+with zipfile.ZipFile("build/vsr_worker.pyz","w") as worker:
+    worker.write("vsr_worker.py","__main__.py")
 with zipfile.ZipFile("build/ui.dat","w",zipfile.ZIP_DEFLATED) as z:
     z.write("shenghua_studio_redesign.html")
     for name in ("chat.js","studio.js","lucide.min.js","chat.css","studio.css","clone.css","inter.woff2","jetbrains-mono.woff2"):

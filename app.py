@@ -298,6 +298,8 @@ def write_ass(
     subtitle_position: tuple[float, float] = (0.5, 0.92),
     backdrop: bool = False,
 ) -> None:
+    subtitle_size = max(12,min(200,int(subtitle_size)))
+    annotation_size = max(12,min(200,int(annotation_size)))
     position_x = round(max(0.0, min(1.0, subtitle_position[0])) * 1920)
     position_y = round(max(0.0, min(1.0, subtitle_position[1])) * 1080)
     lines = [
@@ -342,38 +344,51 @@ def run_with_progress(
 ) -> None:
     """Run FFmpeg and report its encoded-video time as a percentage."""
     monitored = command[:1] + ["-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"] + command[1:]
-    process = subprocess.Popen(
-        monitored,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=NO_CONSOLE,
-    )
-    with process:
-        assert process.stdout is not None and process.stderr is not None
-        for line in process.stdout:
-            if cancelled is not None and cancelled():
+    # Spool diagnostics separately so FFmpeg never waits for a stderr reader.
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        monitored, cwd=cwd, stdout=subprocess.PIPE, stderr=errors,
+        text=True, encoding="utf-8", errors="replace", creationflags=NO_CONSOLE,
+    ) as process:
+        events = Queue()
+        def read_progress():
+            try:
+                for line in process.stdout:
+                    events.put(line)
+            finally:
+                events.put(None)
+        reader = threading.Thread(target=read_progress, daemon=True)
+        reader.start()
+        try:
+            while True:
+                if cancelled and cancelled():
+                    raise RenderCancelled("已取消视频生成。")
+                try:
+                    line = events.get(timeout=.15)
+                except Empty:
+                    continue
+                if line is None:
+                    break
+                key, _, value = line.strip().partition("=")
+                if key in {"out_time_us", "out_time_ms"} and value.isdigit():
+                    on_progress(min(.99, int(value) / 1_000_000 / max(duration, .1)))
+                elif key == "progress" and value == "end":
+                    on_progress(1.0)
+            while process.poll() is None:
+                if cancelled and cancelled():
+                    raise RenderCancelled("已取消视频生成。")
+                time.sleep(.05)
+            if process.returncode:
+                errors.seek(max(0,errors.seek(0,os.SEEK_END)-8192))
+                raise RuntimeError(errors.read().decode("utf8","replace").strip()[-1800:] or "FFmpeg 执行失败。")
+        finally:
+            if process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=3)
+                    process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                raise RenderCancelled("已取消视频生成。")
-            key, _, value = line.strip().partition("=")
-            if key in {"out_time_us", "out_time_ms"} and value:
-                try:
-                    on_progress(min(0.99, max(0.0, float(value) / 1_000_000 / max(duration, 0.1))))
-                except ValueError:
-                    pass
-            elif key == "progress" and value == "end":
-                on_progress(1.0)
-        stderr = process.stderr.read()
-        if process.wait():
-            raise RuntimeError(stderr.strip()[-1800:] or "FFmpeg 执行失败。")
+            reader.join(timeout=1)
 
 
 def media_duration(ffmpeg: str, file: Path) -> float:
@@ -493,7 +508,77 @@ def _pitch_factor(value: str) -> float:
     return max(0.75, min(1.25, 1.0 + float(match.group(1)) / 200.0))
 
 
+class NoApiRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def api_open(request, **kwargs):
+    # A redirect must not carry API credentials or user content to another host.
+    return urllib.request.build_opener(NoApiRedirect).open(request, **kwargs)
+
+
+def api_origin(url):
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    local = host in ("localhost", "127.0.0.1", "::1")
+    if (not host or parsed.username is not None or parsed.password is not None
+            or parsed.fragment or parsed.query or "\\" in url or "%" in parsed.netloc
+            or any(ch.isspace() or ord(ch)<32 for ch in url)
+            or parsed.scheme not in (("http","https") if local else ("https",))):
+        raise ValueError("请使用 HTTPS 接口地址，不含账号、密码或查询参数。")
+    port = parsed.port
+    if port == 0:
+        raise ValueError("接口端口无效。")
+    default = 443 if parsed.scheme == "https" else 80
+    label = f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
+    return f"{parsed.scheme}://{label}" + (f":{port}" if port and port != default else "")
+
+
+def aliyun_origin(url, *, audio=False):
+    origin = api_origin(url)
+    parsed = urllib.parse.urlsplit(origin)
+    domains = ("aliyuncs.com",) if audio else ("aliyuncs.com","aliyun.com")
+    if (parsed.scheme != "https" or parsed.port or not any(
+            parsed.hostname == d or parsed.hostname.endswith("." + d) for d in domains)):
+        raise ValueError("请使用可信的阿里云 HTTPS 地址。")
+    return origin
+
+
+def read_limited(response, limit=50*1024*1024):
+    data = response.read(limit+1)
+    if len(data)>limit:
+        raise ValueError("服务返回的数据过大，请缩短文本后重试。")
+    return data
+
+
+def download_aliyun_audio(url, target):
+    for _ in range(5):
+        aliyun_origin(url.partition("?")[0], audio=True)
+        try:
+            with api_open(url, timeout=TTS_RECEIVE_TIMEOUT) as response:
+                target.write_bytes(read_limited(response))
+                return
+        except urllib.error.HTTPError as error:
+            with error:
+                location = error.headers.get("Location")
+                if error.code not in (301,302,303,307,308) or not location:
+                    raise RuntimeError(f"阿里云音频下载失败（HTTP {error.code}）。") from None
+                url = urllib.parse.urljoin(url, location)
+        except urllib.error.URLError:
+            raise RuntimeError("阿里云音频下载失败，请检查网络。") from None
+    raise ValueError("阿里云音频下载跳转次数过多。")
+
+
+def safe_detail(detail, key=""):
+    text = str(detail)
+    if key:
+        text = text.replace(key,"••••")
+    return re.sub(r"(?i)(bearer\s+|sk-)[^\s,;\"']+", r"\1••••", text)
+
+
 def _validated_https_url(value: str, label: str) -> str:
+    api_origin(value.strip())
     parsed = urllib.parse.urlparse(value.strip())
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError(f"{label}必须是有效的 HTTPS 地址。")
@@ -555,18 +640,18 @@ def synthesize_cloud_tts(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=TTS_RECEIVE_TIMEOUT) as response:
-            body = response.read()
+        with api_open(request, timeout=TTS_RECEIVE_TIMEOUT) as response:
+            body = read_limited(response)
             content_type = response.headers.get("Content-Type", "")
     except urllib.error.HTTPError as error:
-        detail = error.read(800).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"{config.provider} 返回 HTTP {error.code}：{detail or error.reason}") from error
+        detail = error.read(4096).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"{config.provider} 返回 HTTP {error.code}：{safe_detail(detail or error.reason, config.api_key)[:800]}") from error
     except urllib.error.URLError as error:
-        raise RuntimeError(f"无法连接 {config.provider}：{error.reason}") from error
+        raise RuntimeError(f"无法连接 {config.provider}：{safe_detail(error.reason,config.api_key)}") from error
     if config.provider == TTS_PROVIDER_OPENAI:
         if len(body) <= 1024 or "json" in content_type.lower():
             detail = body[:800].decode("utf-8", errors="replace")
-            raise RuntimeError(f"{config.provider} 未返回有效音频：{detail}")
+            raise RuntimeError(f"{config.provider} 未返回有效音频：{safe_detail(detail, config.api_key)}")
         target.write_bytes(body)
         return
     try:
@@ -582,14 +667,7 @@ def synthesize_cloud_tts(
         except (ValueError, TypeError) as error:
             raise RuntimeError("阿里云 TTS 返回的音频数据无效。") from error
         return
-    parsed = urllib.parse.urlparse(str(audio_url))
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or not parsed.hostname.endswith("aliyuncs.com"):
-        raise RuntimeError("阿里云 TTS 未返回可信的音频下载地址。")
-    try:
-        with urllib.request.urlopen(str(audio_url), timeout=TTS_RECEIVE_TIMEOUT) as response:
-            target.write_bytes(response.read())
-    except (urllib.error.HTTPError, urllib.error.URLError) as error:
-        raise RuntimeError("阿里云 TTS 音频下载失败。") from error
+    download_aliyun_audio(str(audio_url), target)
 
 
 def cue_rate_for(cue, rate):
@@ -608,7 +686,10 @@ def cue_providers(cue, configs):
 
 def cached_audio(directory):
     audio = directory / "audio.mp3"
-    return audio.is_file() and audio.stat().st_size > 1024
+    try:
+        return audio.is_file() and audio.stat().st_size > 1024
+    except OSError:
+        return False
 
 
 def cue_is_cached(cue, configs, rate, volume, pitch):
@@ -616,6 +697,17 @@ def cue_is_cached(cue, configs, rate, volume, pitch):
     configs = cue_providers(cue, configs)
     return all(any(cached_audio(cue_cache_dir(part.strip(), c, cue_rate_for(cue, rate), volume, pitch))
                    for c in configs) for part in text.split("[停顿]") if part.strip())
+
+
+def publish_cache(source, destination):
+    # Only the last rename needs to be atomic and on the destination volume.
+    with tempfile.NamedTemporaryFile(dir=destination.parent,delete=False) as tmp:
+        staging = Path(tmp.name)
+    try:
+        shutil.copyfile(source,staging)
+        os.replace(staging,destination)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 async def synthesize_cues(
@@ -637,6 +729,56 @@ async def synthesize_cues(
     provider_configs = providers or [TTSProviderConfig(TTS_PROVIDER_EDGE, voice, model="edge-tts")]
     if not provider_configs:
         raise ValueError("没有可用的配音服务。请配置阿里云或 OpenAI API Key。")
+    if (len(cues)>1 and len(provider_configs)==1 and
+            provider_configs[0].provider in (TTS_PROVIDER_EDGE,TTS_PROVIDER_QWEN,TTS_PROVIDER_OPENAI)):
+        # One request per unique utterance. Align separately in timeline order so a
+        # repeated sentence can still have different timings, pauses and durations.
+        groups = {}
+        for idx, item in enumerate(cues):
+            actual = cue_providers(item, provider_configs)[0]
+            key = (item.spoken or item.text, actual.voice, cue_rate_for(item,rate))
+            groups.setdefault(key,[]).append(idx)
+        pending = iter(groups.values())
+        paths = [None]*len(cues)
+        failed = False
+        finished = 0
+        def stopping():
+            return failed or bool(cancelled and cancelled())
+        async def lane():
+            nonlocal failed, finished
+            for indices in pending:
+                if stopping():
+                    return
+                idx=indices[0]
+                directory=work_dir/f"cue_{idx}"
+                directory.mkdir(exist_ok=True)
+                try:
+                    raw=await synthesize_cues([cues[idx]],voice,directory,ffmpeg,True,rate,volume,pitch,
+                        None,stopping,provider_configs,force)
+                    for n in indices:
+                        paths[n]=raw[0]
+                    finished+=len(indices)
+                    if progress:
+                        progress(f"配音已完成 {finished}/{len(cues)} 条")
+                except RenderCancelled:
+                    raise
+                except Exception as exc:
+                    failed=True
+                    raise RuntimeError(f"第 {idx+1} 条配音失败："+str(exc).removeprefix("第 1 条配音生成失败：")) from exc
+        # Drain in-flight file writers before disposing the job's temporary folder.
+        results=await asyncio.gather(*(lane() for _ in range(min(3,len(groups)))),return_exceptions=True)
+        for exc in results:
+            if isinstance(exc,BaseException) and not isinstance(exc,RenderCancelled):
+                raise exc
+        if stopping() or any(isinstance(exc,RenderCancelled) for exc in results):
+            raise RenderCancelled("已取消配音生成。")
+        if not allow_overflow:
+            for idx,path in enumerate(paths):
+                if stopping():
+                    raise RenderCancelled("已取消配音生成。")
+                paths[idx]=align_voice(ffmpeg,path,cues,idx,work_dir/f"fit_{idx}.mp3",timing)
+        return paths
+
     files: list[Path] = []
     active_provider_index = 0
     for index, cue in enumerate(cues):
@@ -665,6 +807,7 @@ async def synthesize_cues(
             files.append(joined)
             continue
         target: Path | None = None
+        remote_request = False
         provider_errors: list[str] = []
         configs = cue_providers(cue, provider_configs)
         order = list(range(active_provider_index, len(configs)))
@@ -678,6 +821,10 @@ async def synthesize_cues(
             cache_metadata = cache_dir / "metadata.jsonl"
             if not force and cached_audio(cache_dir):
                 target = cache_audio
+                try:
+                    os.utime(cache_audio,None)
+                except OSError:
+                    pass
                 active_provider_index = provider_index
                 if progress is not None:
                     progress(f"正在复用第 {index + 1}/{len(cues)} 条配音缓存（{config.provider}）…")
@@ -698,6 +845,7 @@ async def synthesize_cues(
                         f"正在用 {config.provider} 生成第 {index + 1}/{len(cues)} 条配音{suffix}…"
                     )
                 try:
+                    remote_request = config.provider not in (TTS_PROVIDER_LOCAL,TTS_PROVIDER_CLONE)
                     if config.provider == TTS_PROVIDER_EDGE:
                         communicate = edge_tts.Communicate(
                             text,
@@ -720,9 +868,9 @@ async def synthesize_cues(
                                     metadata.write("\n")
                         if download.stat().st_size <= 1024:
                             raise RuntimeError("Edge TTS 没有返回有效音频。")
-                        os.replace(download, cache_audio)
+                        publish_cache(download, cache_audio)
                         if metadata_target.is_file():
-                            os.replace(metadata_target, cache_metadata)
+                            publish_cache(metadata_target, cache_metadata)
                     else:
                         if config.provider == TTS_PROVIDER_CLONE:
                             from local_clone import synthesize as clone_speech
@@ -742,7 +890,7 @@ async def synthesize_cues(
                                 [
                                     "aresample=48000", f"asetrate=48000*{pitch_factor:.4f}",
                                     "aresample=48000",
-                                    f"atempo={_percent_factor(cue_rate) / pitch_factor:.4f}",
+                                    *tempo_filters(_percent_factor(cue_rate) / pitch_factor),
                                 ]
                             )
                         audio_filters.append(f"volume={_percent_factor(volume):.3f}")
@@ -763,7 +911,7 @@ async def synthesize_cues(
                                 str(normalized),
                             ]
                         )
-                        os.replace(normalized, cache_audio)
+                        publish_cache(normalized, cache_audio)
                         cache_metadata.write_text(
                             json.dumps({"provider": config.provider, "model": config.model}, ensure_ascii=False),
                             encoding="utf-8",
@@ -790,7 +938,7 @@ async def synthesize_cues(
             raise RuntimeError(
                 f"第 {index + 1} 条配音生成失败：" + "；".join(provider_errors)
             )
-        if index + 1 < len(cues):
+        if remote_request and index + 1 < len(cues):
             await asyncio.sleep(0.15)
         if not allow_overflow:
             target = align_voice(ffmpeg, target, cues, index, work_dir/f"fit_{index}.mp3", timing)
@@ -817,17 +965,28 @@ def align_voice(ffmpeg, source, cues, index, target, timing):
     return fit_speech(ffmpeg,source,cue.end-cue.start,target,duration)
 
 
+def tempo_filters(speed):
+    # Each FFmpeg atempo stage needs a factor >= 0.5. Positive pitch at
+    # the slowest slider setting can take the compensated rate below 0.5.
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("语速必须大于零。")
+    filters = []
+    while speed < .5:
+        filters.append("atempo=0.5")
+        speed *= 2
+    while speed > 2:
+        filters.append("atempo=2")
+        speed /= 2
+    return filters + [f"atempo={speed:.6f}"]
+
+
 def fit_speech(ffmpeg, source, slot, target, duration=None):
     if slot <= 0:
         raise ValueError("字幕时长必须大于零。")
     speed = (duration if duration is not None else media_duration(ffmpeg,source))/slot
     if speed <= 1:
         return source
-    filters = []
-    while speed>2:
-        filters.append("atempo=2")
-        speed/=2
-    run([ffmpeg,"-y","-i",str(source),"-af",",".join(filters+[f"atempo={speed:.6f}"]),str(target)])
+    run([ffmpeg,"-y","-i",str(source),"-af",",".join(tempo_filters(speed)),str(target)])
     return target
 
 
@@ -838,24 +997,63 @@ def build_tts_audio(
     voice_files: list[Path],
     target: Path,
     sequentialize: bool = False,
-) -> None:
-    command = [ffmpeg, "-y"]
-    for file in voice_files:
-        command.extend(["-i", str(file)])
-    parts = [f"anullsrc=r=48000:cl=mono,atrim=duration={video_duration:.3f}[silence]"]
-    inputs = ["[silence]"]
+    cancelled: Callable[[], bool] | None = None,
+) -> float:
+    """Mix at the chosen rate and report speech beyond the video boundary."""
+    if len(cues) != len(voice_files) or not cues:
+        raise ValueError("请检查字幕和音频数量。")
+
+    def check_cancel():
+        if cancelled and cancelled():
+            raise RenderCancelled("已取消配音合成。")
+
+    def mix(group, origin_ms, output, final=False):
+        check_cancel()
+        command = [ffmpeg,"-nostdin","-y"]
+        filters = []
+        for i,(start_ms,path) in enumerate(group):
+            command.extend(["-i",str(path)])
+            filters.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=mono,"
+                           f"adelay={start_ms-origin_ms}:all=1[a{i}]")
+        graph = "".join(f"[a{i}]" for i in range(len(group)))
+        graph += f"amix=inputs={len(group)}:duration=longest:normalize=0"
+        if final:
+            graph += f",apad,atrim=duration={video_duration:.6f}"
+        filters.append(graph+"[voice]")
+        command.extend(["-filter_complex",";".join(filters),"-map","[voice]"])
+        command.extend(["-c:a","libmp3lame","-b:a","192k"] if final else ["-c:a","pcm_f32le"])
+        command.append(str(output))
+        run_with_progress(command,video_duration,lambda _:None,cancelled=cancelled)
+
     next_available = 0.0
-    for index, cue in enumerate(cues):
-        start = max(cue.start, next_available) if sequentialize else cue.start
+    scheduled = []
+    for cue,path in zip(cues,voice_files):
+        check_cancel()
+        start = max(cue.start,next_available) if sequentialize else cue.start
         if sequentialize:
-            next_available = start + media_duration(ffmpeg, voice_files[index])
-        delay = round(start * 1000)
-        parts.append(f"[{index}:a]aresample=48000,adelay={delay}|{delay}[voice{index}]")
-        inputs.append(f"[voice{index}]")
-    parts.append("".join(inputs) + f"amix=inputs={len(inputs)}:duration=longest:normalize=0[mixed]")
-    parts.append(f"[mixed]atrim=duration={video_duration:.3f}[voice]")
-    command.extend(["-filter_complex", ";".join(parts), "-map", "[voice]", "-c:a", "libmp3lame", "-b:a", "192k", str(target)])
-    run(command)
+            next_available = start + media_duration(ffmpeg,path)
+        scheduled.append((round(start*1000),path))
+    scheduled.sort(key=lambda item:item[0])
+    # Keep absolute millisecond origins across groups, including overlapping cues.
+    # Bounded fan-in avoids Windows command-line limits and hundreds of decoders.
+    with tempfile.TemporaryDirectory(prefix="offvox-mix-",dir=target.parent) as tmp:
+        level = 0
+        while len(scheduled)>24:
+            reduced = []
+            for offset in range(0,len(scheduled),24):
+                group = scheduled[offset:offset+24]
+                origin = group[0][0]
+                path = Path(tmp)/f"{level}-{offset}.wav"
+                mix(group,origin,path)
+                if level:
+                    for _,old in group:
+                        old.unlink()
+                reduced.append((origin,path))
+            scheduled = reduced
+            level += 1
+        mix(scheduled,0,target,True)
+    # Ignore sub-frame rounding and MP3 padding when checking the tail.
+    return next_available - video_duration if next_available > video_duration + .08 else 0.0
 
 
 def final_audio_filter(
@@ -888,6 +1086,7 @@ def final_audio_filter(
 def ai_chat_endpoint(base_url: str) -> str:
     """Return the OpenAI-compatible Chat Completions endpoint for a provider."""
     value = base_url.strip().rstrip("/")
+    api_origin(value)
     parsed = urllib.parse.urlparse(value)
     is_local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
     if parsed.scheme not in ({"https"} if not is_local else {"http", "https"}) or not parsed.netloc:
@@ -909,6 +1108,85 @@ def _connection_lost(reason):
             or (isinstance(reason, str) and re.search(r"\bWinError 1005[34]\b", reason, re.I) is not None))
 
 
+class ChatStop(threading.Event):
+    """Wake a blocking urllib read as well as stopping delivery to the UI."""
+    def __init__(self):
+        super().__init__()
+        self.response = None
+
+    def set(self):
+        super().set()
+        import socket
+        raw = getattr(getattr(self.response,"fp",None),"raw",None)
+        sock = getattr(raw,"_sock",None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            # Windows may keep a pending recv alive after shutdown while the
+            # response still owns a makefile(). Detach only this request's socket.
+            if os.name=="nt":
+                try:
+                    handle=sock.detach()
+                    if handle!=-1:
+                        socket.close(handle)
+                except OSError:
+                    pass
+
+
+def read_chat_stream(response, emit, stop):
+    parts=[]
+    total=0
+    finished=False
+    while True:
+        if stop.is_set():
+            raise RenderCancelled("已停止生成。")
+        line=response.readline(1024*1024+1)
+        total+=len(line)
+        if len(line)>1024*1024 or total>16*1024*1024:
+            raise RuntimeError("回复过长，请缩短问题后重试。")
+        if not line:
+            break
+        line=line.decode("utf-8-sig").strip()
+        if not line or line.startswith((":", "id:", "event:", "retry:")):
+            continue
+        if not parts and line.startswith("{"):
+            # Some OpenAI-compatible gateways silently ignore stream=true.
+            return json.loads(line+read_limited(response,16*1024*1024-total).decode("utf8"))
+        if not line.startswith("data:"):
+            raise RuntimeError("无法解析流式响应。")
+        data=line[5:].strip()
+        if data=="[DONE]":
+            finished=True
+            break
+        if not data:
+            continue
+        obj=json.loads(data)
+        if not isinstance(obj,dict) or obj.get("error"):
+            raise RuntimeError("服务中断了回复，请稍后重试。")
+        choices=obj.get("choices")
+        if not choices:
+            continue
+        choice=choices[0]
+        delta=choice.get("delta") or choice.get("message") or {}
+        chunk=delta.get("content")
+        if isinstance(chunk,list):
+            chunk="".join(str(c.get("text","")) for c in chunk if isinstance(c,dict))
+        if isinstance(chunk,str) and chunk:
+            if stop.is_set():
+                raise RenderCancelled("已停止生成。")
+            parts.append(chunk)
+            emit(chunk)
+        if choice.get("finish_reason"):
+            finished=True
+    if stop.is_set():
+        raise RenderCancelled("已停止生成。")
+    if not finished:
+        raise RuntimeError("回复连接已中断，请重试。")
+    return {"choices":[{"message":{"content":"".join(parts)}}]}
+
+
 def api_chat_completion(
     config: AIProviderConfig,
     messages: list[dict[str, object]],
@@ -917,6 +1195,8 @@ def api_chat_completion(
     timeout: float = 90.0,
     caption_progress: Callable[[str], None] | None = None,
     adaptive: bool = False,
+    on_delta=None,
+    stop=None,
 ) -> str:
     """Call an OpenAI-compatible chat/vision endpoint without an SDK dependency."""
     if not config.enabled:
@@ -930,7 +1210,7 @@ def api_chat_completion(
     payload: dict[str, object] = {
         "model": config.model.strip(),
         "messages": messages,
-        "stream": False,
+        "stream": on_delta is not None,
         "temperature": 0.1,
     }
     if json_output:
@@ -948,9 +1228,25 @@ def api_chat_completion(
             "Content-Type": "application/json",
             "User-Agent": "OffVox/0.3",
         }, method="POST")
-        with urllib.request.urlopen(request, timeout=max(timeout, 180) if retry_caption else timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        if stop is not None and stop.is_set():
+            raise RenderCancelled("已停止生成。")
+        with api_open(request, timeout=max(timeout, 180) if retry_caption else timeout) as response:
+            if stop is not None:
+                stop.response=response
+                try:
+                    if stop.is_set():
+                        raise RenderCancelled("已停止生成。")
+                    if on_delta is not None and "application/json" not in response.headers.get("Content-Type","").lower():
+                        return read_chat_stream(response,on_delta,stop)
+                    return json.loads(read_limited(response,16*1024*1024).decode("utf8"))
+                finally:
+                    stop.response=None
+            return json.loads(read_limited(response, 16*1024*1024).decode("utf-8"))
 
+    if on_delta is not None:
+        stop=stop or ChatStop()
+        if stop.is_set():
+            raise RenderCancelled("已停止生成。")
     control = getattr(caption_progress, "control", None)
     attempts = 4 if retry_caption and not adaptive else 1
     for attempt in range(attempts):
@@ -965,12 +1261,16 @@ def api_chat_completion(
                 detail = str(info.get("message") or info.get("code") or "")
                 if re.search(r"timed?[_ -]?out|超时", detail, re.I):
                     raise TimeoutError(detail)
-                raise RuntimeError(f"{config.provider} 返回错误：{detail[:240]}")
+                raise RuntimeError(f"{config.provider} 返回错误：{safe_detail(detail, config.api_key)[:240]}")
             break
         except urllib.error.HTTPError as error:
             if not retry_caption or error.code not in (408, 502, 503, 504):
-                detail = error.read(800).decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"{config.provider} 返回 HTTP {error.code}：{detail or error.reason}") from error
+                detail = error.read(4096).decode("utf-8", errors="replace").strip()
+                if (on_delta is not None and error.code in (400,422) and not stop.is_set()
+                        and re.search(r"stream|流式",detail,re.I)):
+                    error.close()
+                    return api_chat_completion(config,messages,timeout=timeout,stop=stop)
+                raise RuntimeError(f"{config.provider} 返回 HTTP {error.code}：{safe_detail(detail or error.reason, config.api_key)[:800]}") from error
             error.close()
             cause = error
         except (OSError, http.client.IncompleteRead) as error:
@@ -978,7 +1278,7 @@ def api_chat_completion(
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
             interrupted = _connection_lost(reason)
             if not isinstance(reason, TimeoutError) and not (retry_caption and interrupted):
-                raise RuntimeError(f"无法连接 {config.provider}：{reason}") from error
+                raise RuntimeError(f"无法连接 {config.provider}：{safe_detail(reason,config.api_key)}") from error
             cause = error
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise RuntimeError(f"{config.provider} 返回了无法解析的响应。") from error
@@ -1432,7 +1732,10 @@ def render(
     separated_music: bool = False,
     erasure: dict | None = None,
     auto_ends: list | None = None,
+    on_overrun: Callable[[float], None] | None = None,
 ) -> Path:
+    if resolution not in {"原始","720p","1080p","2160p"}:
+        raise ValueError("请选择有效的输出分辨率。")
     if not video.is_file():
         raise ValueError("请选择有效的视频文件。")
     if generate_voiceover and not subtitles and not erasure and not background_music:
@@ -1458,7 +1761,7 @@ def render(
             subtitles = list(subtitles)
             voice_file = temp / "voiceover.mp3"
             if generate_voiceover:
-                progress("正在生成 AI 配音…" if burn_subtitles else "正在生成 AI 配音；较长旁白会自动顺延…")
+                progress("正在按所选语速配音，较长旁白会自动顺延…" if natural else "正在按字幕时长对齐配音…")
                 voice_files = asyncio.run(
                     synthesize_cues(
                         subtitles, voice_id, temp, ffmpeg, allow_overflow=natural,
@@ -1469,14 +1772,16 @@ def render(
                 )
                 if cancelled is not None and cancelled():
                     raise RenderCancelled("已取消视频生成。")
-                build_tts_audio(ffmpeg, video_duration, subtitles, voice_files, voice_file, sequentialize=natural)
+                overrun = build_tts_audio(ffmpeg, video_duration, subtitles, voice_files, voice_file, sequentialize=natural, cancelled=cancelled)
+                if overrun and on_overrun:
+                    on_overrun(overrun)
             else:
                 progress("正在按混音设置处理原声与配乐…")
             write_ass(subtitles if burn_subtitles else [], annotations, temp / "subtitles.ass", subtitle_size, annotation_size, subtitle_position, backdrop)
             report_percent(0.35)
             progress("正在烧录字幕、注释和配音…" if generate_voiceover else "正在烧录字幕和注释…")
             audio_filter = final_audio_filter(
-                mute_original_audio if generate_voiceover or separated_music else False,
+                mute_original_audio if generate_voiceover or separated_music or use_background_music else False,
                 media_has_audio(ffmpeg, video),
                 has_background_music=use_background_music,
                 background_volume=background_volume,

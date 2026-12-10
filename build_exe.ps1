@@ -33,17 +33,10 @@ Copy-Item -LiteralPath $edgeLicense -Destination (Join-Path $licenseTarget 'edge
 $ffmpegLicense = python -c "from importlib.metadata import distribution; d=distribution('imageio-ffmpeg'); print(d.locate_file(next(f for f in d.files if '.dist-info/' in str(f) and f.name.lower() in ('license','license.txt'))))"
 Copy-Item -LiteralPath $ffmpegLicense -Destination (Join-Path $licenseTarget 'imageio-ffmpeg-LICENSE.txt')
 
-$artifact = Join-Path $releaseRoot "OffVox-$artifactVersion-Windows-x64.zip"
-$checksum = "$artifact.sha256"
-Remove-Item -LiteralPath $artifact, $checksum -Force -ErrorAction SilentlyContinue
-python -c "import shutil,sys;shutil.make_archive(sys.argv[1][:-4],'zip',sys.argv[2])" $artifact $packageRoot
-if ($LASTEXITCODE) { throw "Archive failed" }
-$hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
-Set-Content -LiteralPath $checksum -Value "$hash  $([IO.Path]::GetFileName($artifact))" -Encoding ascii
-Write-Host "Completed: $artifact"
-Write-Host "SHA-256: $hash"
+Write-Host "Local application: $packageRoot"
 
 if ($SignRelease) {
     python release_offvox.py $packageRoot
     if ($LASTEXITCODE) { throw "Signing failed" }
+    Write-Host "Signed update: $releaseRoot\Gitee-$artifactVersion"
 }

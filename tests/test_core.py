@@ -263,9 +263,11 @@ class AIProviderTests(unittest.TestCase):
             ) as chat:
                 cues = app.generate_visual_caption_cues(image, app.AIProviderConfig(
                     "本地视觉模型", "local", "http://localhost", "test"), lambda _: None, preferences={"style":"软件操作教程"})
-        self.assertEqual(len(cues),3)
-        self.assertEqual(cues[0].text+cues[1].text,line)
-        self.assertEqual((cues[0].start,cues[1].end,cues[2].start,cues[2].end),(0,9,18,21))
+        self.assertEqual(len(cues),2)
+        self.assertEqual(cues[0].text,line)
+        self.assertEqual((cues[0].start,cues[1].start,cues[1].end),(0,18,21))
+        self.assertLess(cues[0].end,9)
+        self.assertGreaterEqual(app.caption_limits([0,cues[0].end],"+0%")[0],len(line))
         self.assertIn(line, chat.call_args_list[1].args[1][-1]["content"][0]["text"])
 
     def test_video_input_and_continuity_edit(self):

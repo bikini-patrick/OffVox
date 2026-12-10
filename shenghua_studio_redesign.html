@@ -165,7 +165,17 @@
         .cue-extra{display:none;gap:2px;flex:none}.group:is(:hover,:focus-within,[data-active=true])>.cue-extra{display:flex}
         #videoSubtitleOverlay.draggable-subtitle{cursor:move;touch-action:none}#videoSubtitleOverlay.draggable-subtitle:hover{outline:1px dashed #93c5fd99;outline-offset:3px}#videoSubtitleOverlay.draggable-subtitle:hover:before{content:"按住可拖动字幕位置";position:absolute;bottom:calc(100% + 4px);left:0;white-space:nowrap;color:#bfdbfe;background:#101014dd;border-radius:4px;padding:2px 5px;font:10px sans-serif}
         .cue-number{width:23px;flex:none;color:#a1a1aa;font:11px monospace;border-radius:5px;padding:3px 0}.cue-number[aria-pressed=true]{color:#c7d2fe;background:#6366f133}
-        #multiSelectBar{display:flex;align-items:center;gap:3px}#multiSelectBar[hidden]{display:none}#multiSelectBar button{padding:3px 6px;font-size:10px}#batchDelete{color:#fda4af!important;background:#f43f5e12!important}
+        #multiSelectBar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+        #multiSelectBar[hidden],#enterCueSelection[hidden],.selecting-cues #scriptToolbar>div:first-child,.selecting-cues #scriptToolbar>div:last-child{display:none}
+        #multiSelectBar button,#batchRole,#enterCueSelection{height:28px;padding:3px 8px;font-size:12px;line-height:18px;border-radius:7px}
+        #batchRole,#enterCueSelection{color:#a5b4fc;border:1px solid #6366f14d;background-color:#6366f11a}
+        #enterCueSelection{margin:0 8px}#batchRole{padding-right:26px;width:auto;cursor:pointer}
+        #batchCount{font-size:12px;color:#a5b4fc;margin-right:3px}
+        #batchDelete{color:#fda4af!important;background:#f43f5e12!important}
+        #multiSelectBar :disabled{opacity:.5;cursor:default}
+        .selecting-cues .cue-number[aria-pressed=false]{outline:1px solid #8888a577}
+        html[data-theme=light] :is(#batchRole,#batchCount,#enterCueSelection){color:#4338ca}
+        html[data-theme=light] #batchDelete{color:#be123c!important}
         #scriptToolbar:has(#multiSelectBar:not([hidden])){height:auto;min-height:44px;flex-wrap:wrap;gap:4px;padding-top:3px;padding-bottom:3px}
         #scriptSplitter{height:6px;flex:none;cursor:row-resize;touch-action:none;background:#101014;position:relative}#scriptSplitter:is(:hover,:active,:focus-visible):after{content:"";position:absolute;inset:2px 0;background:#818cf880}
         #scriptSection{min-height:140px;max-height:60vh}#scriptSection[style*="--script-height"]{flex:0 0 var(--script-height)}
@@ -421,7 +431,7 @@
                 <div class="leading-tight">
                     <div class="brand-title-row text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
                         画外声
-                        <button type="button" class="brand-pro-badge" id="versionCheck" title="检查更新">v1.3.2</button>
+                        <button type="button" class="brand-pro-badge" id="versionCheck" title="检查更新">v1.3.3</button>
                     </div>
                     <div class="text-[10px] text-zinc-500 hidden sm:block">AI 视频配音工作台</div>
                 </div>
@@ -738,7 +748,16 @@
                         <span id="bilingualBadge" class="hidden px-2 py-0.5 rounded-full bg-indigo-500/15 text-[10px] text-indigo-300 border border-indigo-500/25">双语已开启</span>
                     </div>
 
-                    <div id="multiSelectBar" hidden><button id="batchDelete" onclick="deleteSelectedCues()"></button><button onclick="multiSelection.clear();renderSubtitles()">取消多选</button></div>
+                    <button id="enterCueSelection" type="button" hidden onclick="setCueSelectionMode(true)" title="多选字幕，批量设置语气或删除">多选</button>
+                    <div id="multiSelectBar" hidden>
+                        <span id="batchCount" aria-live="polite"></span>
+                        <button type="button" id="selectAllCues" onclick="selectAllCues()">全选</button>
+                        <select id="batchRole" aria-label="批量设置语气" onchange="applyBatchRole(this.value)" title="统一调整选中字幕的语气，保留每句的音色">
+                            <option value="" disabled selected>设置语气</option>
+                        </select>
+                        <button type="button" id="batchDelete" onclick="deleteSelectedCues()">删除</button>
+                        <button type="button" onclick="setCueSelectionMode(false)">退出多选</button>
+                    </div>
                     <span id="scriptStatus" role="status" aria-live="polite"></span>
                     <div id="captionControls" hidden>
                         <button type="button" id="pauseCaption" title="暂停后，当前请求完成时会保留结果">暂停</button>
@@ -757,7 +776,7 @@
                                     <i data-lucide="wand-2" class="w-3.5 h-3.5 text-indigo-400"></i>
                                     <div>
                                         <div class="font-medium">AI 生成内容字幕</div>
-                                        <div class="text-[10px] text-zinc-500">按动作发展生成连贯旁白</div>
+                                        <div class="text-[10px] text-zinc-500">按主题连贯口播，给画面留白</div>
                                     </div>
                                 </button>
                                 <button onclick="closeAllDropdowns(); aiPolishSubtitles()" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs text-zinc-200 hover:bg-white/10 transition-colors text-left">
@@ -1249,8 +1268,7 @@
 
             const validIds=new Set(subtitles.map(s=>s.id));
             for(const id of multiSelection)if(!validIds.has(id))multiSelection.delete(id);
-            $("multiSelectBar").hidden=!multiSelection.size;
-            $("batchDelete").textContent="删除选中的 "+multiSelection.size+" 条";
+            updateCueSelectionBar();
             if(!subtitles.length){
                 listEl.innerHTML='<div class="script-empty"><i data-lucide="captions"></i><strong>暂无配音脚本</strong><small>可根据视频画面生成字幕，也可导入已有脚本。</small><div><button onclick="aiGenerateSubtitles()"><i data-lucide="sparkles"></i>AI 生成内容字幕</button><button onclick="importSubs()">导入 SRT</button><button onclick="addSubtitleRow()">手动添加</button></div></div>';
             }
@@ -1268,13 +1286,13 @@
                 row.id="script-cue-"+sub.id;
                 row.dataset.active=String(isActive);
                 row.onclick = (event) => {
-                    if(event.ctrlKey || event.metaKey){toggleCueSelection(sub.id);return}
+                    if(selectingCues || event.ctrlKey || event.metaKey || event.shiftKey){toggleCueSelection(sub.id,event.shiftKey);return}
                     highlightActiveCue(sub.id);
                     seekTime(sub.start);
                 };
 
                 row.innerHTML = `
-                    <button type="button" class="cue-number" aria-label="多选第 ${idx+1} 条字幕" aria-pressed="${multiSelection.has(sub.id)}" title="点击行号切换多选" onclick="event.stopPropagation();toggleCueSelection(${sub.id})">${multiSelection.has(sub.id)?'✓':String(idx+1).padStart(2,'0')}</button>
+                    <button type="button" class="cue-number" aria-label="多选第 ${idx+1} 条字幕" aria-pressed="${multiSelection.has(sub.id)}" title="点击行号多选，按住 Shift 连选" onclick="event.stopPropagation();toggleCueSelection(${sub.id},event.shiftKey)">${multiSelection.has(sub.id)?'✓':String(idx+1).padStart(2,'0')}</button>
                     <div class="hidden xl:flex items-center gap-1 shrink-0 font-mono text-[10px]">
                         <span class="px-1.5 py-0.5 rounded bg-studio-950/80 text-zinc-300 border border-white/[0.06]">${formatShortTime(sub.start)}</span>
                         <span class="text-zinc-600">→</span>
@@ -1339,6 +1357,7 @@
                 block.textContent = sub.text;
                 block.onclick = (e) => {
                     e.stopPropagation();
+                    if(selectingCues||e.ctrlKey||e.metaKey||e.shiftKey){toggleCueSelection(sub.id,e.shiftKey);return}
                     highlightActiveCue(sub.id);
                     seekTime(sub.start);
                 };

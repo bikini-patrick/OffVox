@@ -6,7 +6,7 @@ import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from offvox_public import PUBLIC
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 LATEST = "https://gitee.com/api/v5/repos/happy0314/OffVox/releases/latest"
 BASE = "https://gitee.com/happy0314/OffVox/releases/download/v"
 CONFIG = Path(os.getenv("LOCALAPPDATA",Path.home()))/"OffVox"/"updates.json"

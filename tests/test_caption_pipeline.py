@@ -80,7 +80,7 @@ class LongVideoTests(unittest.TestCase):
                 dict(items=[dict(index=i, text="动作") for i in range(3)]))):
             result = app.generate_visual_caption_cues(self.video, self.cfg, logs.append)
         self.assertEqual(offsets, [0, 121/3, 121/3, 242/3])
-        self.assertEqual(result[-1].end, 121)
+        self.assertEqual(result,[app.Cue(0,2.4,"动作")])  # Duplicate observations need only one spoken line.
         self.assertTrue(any("已恢复" in msg for msg in logs))
         self.assertFalse(saved.exists())
 
@@ -206,7 +206,9 @@ class LongVideoTests(unittest.TestCase):
             self.assertEqual(percentages, sorted(percentages))
             self.assertEqual(percentages[-1], 100)
             self.assertTrue(all(a.end<=b.start for a,b in zip(results,results[1:])))
-            self.assertGreater(results[-1].end, 129)
+            self.assertLessEqual(results[-1].end,130)
+            self.assertGreaterEqual(results[-1].start,130*2/3)
+            self.assertLessEqual(results[-1].end-results[-1].start,4.1)
             if provider=="Qwen API":
                 self.assertEqual(batches, [0,0,0])
             else:

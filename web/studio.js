@@ -21,6 +21,7 @@ let config, activeMedia=null, reference=null, bgm=null, track=null, revision=0, 
 let natural=false, duck=false, musicVolume=.2, voiceMuted=false, solo=false, hideSubs=false;
 let position=[.5,.92], outputDir="", dirty=false, lastDraft="", exportJob=null, lastView=0, nextId=1;
 const multiSelection=new Set();
+let selectingCues=false, selectionAnchor=null;
 let defaultSettings;
 let draftInFlight=false;
 const api=()=>window.pywebview.api;
@@ -301,7 +302,7 @@ function activate(item){
     if(activeMedia){
         Object.assign(activeMedia,{cues:subtitles,track,undoStack,redoStack,tts:settings().tts,natural});
     }
-    player.pause();audition.pause();narration.pause();multiSelection.clear();
+    player.pause();audition.pause();narration.pause();resetCueSelection();
     revision++;markDirty();activeMedia=item;
     $("videoSubtitleOverlay").classList.toggle("draggable-subtitle",!!item);
     undoStack=item?.undoStack||[];redoStack=item?.redoStack||[];updateUndoRedoUI();
@@ -516,7 +517,7 @@ async function importVideos(){
 async function importSubs(){
     if(!activeMedia)return showToast("请先导入视频","warn");
     const rows=await api().subtitles("import");
-    if(rows){saveHistory();subtitles=normalize(rows);refreshCues()}
+    if(rows){saveHistory();resetCueSelection();subtitles=normalize(rows);refreshCues()}
 }
 async function exportSRT(){const path=await api().subtitles("export",serialize());if(path)showToast("字幕已保存："+path,"success")}
 const taskLabels={novel:"小说配音",erase_preview:"预览字幕擦除效果",erase_video:"擦除画面字幕",retake:"重配本句",test:"测试视觉服务",voices:"刷新在线音色",captions:"分析视频画面",polish:"润色脚本",translate:"翻译脚本",preview:"生成试听",track:"合成全片配音",export:"导出视频",separate:"提取原片伴奏",clone:"克隆音色",proxy:"转换预览格式",music_proxy:"转换配乐预览格式",strip:"移除内封字幕"};
@@ -552,7 +553,7 @@ async function runAction(kind,extra={}){
         return api().task(kind,token,data);
     },result=>{
         if(["translate","polish","captions"].includes(kind)){
-            saveHistory();subtitles=normalize(result);refreshCues();
+            saveHistory();resetCueSelection();subtitles=normalize(result);refreshCues();
             const review=kind==="captions"?result.flatMap((row,i)=>row.reviewLimit==null?[]:[i+1]):[];
             const warning=kind==="captions"&&result[0]?.captionWarning;
             if(warning)showToast(warning,"warn","captionReview");
@@ -626,10 +627,10 @@ function aiGenerateSubtitles(){
     const owner=activeMedia;
     const {d,body,button}=panel(subtitles.length?"重新生成内容字幕":"AI 生成内容字幕","sparkles");
     d.classList.add("narration-dialog");
-    const styles=["智能匹配","纪录片解说","旅行风景","软件操作教程","产品介绍","科普解说","短视频口播","第一人称讲述","自定义提示词"];
+    const styles=["智能匹配","自然口播","纪录片解说","旅行风景","软件操作教程","产品介绍","科普解说","短视频口播","第一人称讲述","自定义提示词"];
     body.innerHTML='<div class="narr-source"><span></span><small></small></div>'+
         '<label class="audit-field">旁白风格<select id="narrStyle"></select></label>'+
-        '<label class="audit-field" id="narrPromptBox" hidden>自定义提示词<textarea id="narrPrompt" rows="4" maxlength="800" placeholder="例如：像带朋友参观一样解说，语气轻松，重点说明操作步骤。"></textarea></label>'+
+        '<label class="audit-field" id="narrPromptBox" hidden>自定义提示词<textarea id="narrPrompt" rows="4" maxlength="800" placeholder="例如：像教朋友一样讲清操作目的，等网页加载时留白。"></textarea></label>'+
         '<fieldset><legend>旁白密度</legend><div class="narr-density"></div><small id="narrDensityHelp"></small></fieldset>'+
         '<label class="audit-field">画面分析方式<select id="narrMode"><option value="自动">自动选择</option><option>高清关键帧</option><option>时间码拼图</option></select></label>'+
         '<small id="narrModeHelp"></small><div class="narr-confirm"></div>';
@@ -640,7 +641,7 @@ function aiGenerateSubtitles(){
     style.value=styles.includes(narrationPrefs.style)?narrationPrefs.style:styles[0];
     prompt.value=narrationPrefs.custom||"";
     mode.value=narrationPrefs.mode;if(!mode.value)mode.value="自动";
-    const densities={"精简":"只讲关键变化，给画面留出更多空白。","自然":"按事件连贯讲述，在段落间适当停顿。","详细":"保留更多操作和细节，仍按朗读时长控制字数。"};
+    const densities={"精简":"只讲关键变化，给画面留出更多空白。","自然":"把相关画面串成完整的口播，重复操作和等待时留白。","详细":"保留更多操作和细节，仍按朗读时长控制字数。"};
     for(const name of Object.keys(densities)){
         const label=document.createElement("label"),input=document.createElement("input");
         input.type="radio";input.name="narrDensity";input.value=name;
@@ -657,7 +658,7 @@ function aiGenerateSubtitles(){
             video?"分段发送压缩后的无声视频，极短片段使用关键帧。":"根据题材和画面选择拼图或高清关键帧，教程优先保留文字细节。";
     }
     body.onchange=explain;explain();
-    body.querySelector(".narr-confirm").textContent=subtitles.length?"生成成功后替换当前字幕，可撤销。":"先记录画面，再统稿并校准时间轴。";
+    body.querySelector(".narr-confirm").textContent=subtitles.length?"生成成功后替换当前字幕，可撤销。":"先看完整段视频，再挑重点讲，不必每个画面都配字幕。";
     button("取消",()=>d.close());
     button("开始生成",()=>{
         if(owner!==activeMedia){d.close();return}
@@ -1253,7 +1254,7 @@ async function initializeWorkspace(){
     $("startExportBtn").previousElementSibling.onclick=()=>{if(exportJob)api().cancel_job(exportJob);else closeExportModal()};
     $("projectTitle").parentElement.title="恢复自动保存的草稿";
     setInterval(()=>saveProject(true).catch(e=>showToast(e.message,"warn")),20000);
-    document.addEventListener("change",e=>{if(activeMedia&&e.target.matches("input:not([type=password]),select"))markDirty()});
+    document.addEventListener("change",e=>{if(activeMedia&&e.target!==$("batchRole")&&e.target.matches("input:not([type=password]),select"))markDirty()});
     wireScrubbing();document.body.dataset.ready="true";
 }
 function playLaunchIntro(){
@@ -1358,14 +1359,63 @@ function wireScrubbing(){
     }
 }
 
-function toggleCueSelection(id){
-    if(multiSelection.has(id))multiSelection.delete(id);else multiSelection.add(id);
+function resetCueSelection(){
+    multiSelection.clear();selectionAnchor=null;selectingCues=false;
+}
+function setCueSelectionMode(enabled){
+    resetCueSelection();
+    selectingCues=enabled;
     renderSubtitles();
 }
+function toggleCueSelection(id,range=false){
+    const anchor=range?subtitles.findIndex(s=>s.id===selectionAnchor):-1;
+    const end=subtitles.findIndex(s=>s.id===id);
+    if(end<0)return;
+    if(anchor>=0){
+        for(let i=Math.min(anchor,end);i<=Math.max(anchor,end);i++)multiSelection.add(subtitles[i].id);
+    }else{
+        if(multiSelection.has(id))multiSelection.delete(id);else multiSelection.add(id);
+        selectionAnchor=id;
+    }
+    renderSubtitles();
+}
+function selectAllCues(){
+    selectingCues=true;selectionAnchor=null;
+    if(multiSelection.size===subtitles.length)multiSelection.clear();
+    else for(const s of subtitles)multiSelection.add(s.id);
+    renderSubtitles();
+}
+function updateCueSelectionBar(){
+    const count=multiSelection.size;
+    if(!subtitles.length)resetCueSelection();
+    const open=selectingCues||count>0;
+    $("multiSelectBar").hidden=!open;
+    $("enterCueSelection").hidden=open||!subtitles.length;
+    $("scriptSection").classList.toggle("selecting-cues",open);
+    $("batchCount").textContent=count?"已选 "+count+" 条":"点击行号选择";
+    $("selectAllCues").textContent=count===subtitles.length?"清空选择":"全选";
+    $("batchRole").disabled=$("batchDelete").disabled=!count;
+    $("batchRole").value="";
+}
+function applyBatchRole(value){
+    const index=roles.indexOf(value);
+    if(index<0||!multiSelection.size)return;
+    const changedRows=subtitles.filter(s=>multiSelection.has(s.id)&&(s.roleIdx||0)!==index);
+    $("batchRole").value="";
+    if(!changedRows.length)return showToast("所选字幕已经是「"+value+"」语气");
+    saveHistory();
+    for(const row of changedRows){
+        row.roleIdx=index;
+        readyCues.delete(row.id);
+    }
+    refreshCues();
+    showToast("已将 "+changedRows.length+" 条字幕改为「"+value+"」，可点击「重配改动句」","success");
+}
+for(const role of roles)$("batchRole").add(new Option(role,role));
 async function deleteSelectedCues(){
     const selected=new Set(multiSelection),media=activeMedia;
     if(!selected.size||!await studioConfirm({title:"删除选中字幕？",desc:"将从当前脚本中删除 "+selected.size+" 条字幕。",okText:"删除字幕",danger:true})||media!==activeMedia)return;
-    saveHistory();subtitles=subtitles.filter(s=>!selected.has(s.id));multiSelection.clear();refreshCues();
+    saveHistory();subtitles=subtitles.filter(s=>!selected.has(s.id));resetCueSelection();refreshCues();
 }
 document.addEventListener("keydown",e=>{
     if(e.key!=="Delete"||!multiSelection.size||e.target.matches("input,textarea,select")||document.querySelector("dialog[open]"))return;

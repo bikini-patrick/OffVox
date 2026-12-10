@@ -7,18 +7,19 @@ import re
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
 
 STYLES = {
-    "智能匹配": "根据全片判断题材，教程按操作目的讲解，纪实按事件发展讲解，保持同一视角。",
+    "智能匹配": "根据全片判断题材，录屏像朋友带着上手，讲清为什么这样做和做完有什么用，纪实按事件发展讲解，保持同一视角。",
     "纪录片解说": "克制的第三人称纪实。用主体的连续动作和环境变化推进叙事，保留悬念，不揣测动机。",
     "旅行风景": "用路线、远近和景色变化串起旅程。地名须有画面依据，避免堆砌形容词。",
-    "软件操作教程": "面向初学者，依次说明操作目标、点击位置、可见结果。保留准确的控件名，不编造点击。",
+    "软件操作教程": "像坐在新手旁边教他，先说要解决什么，再把几步串成一个小窍门。只在关键处点出控件名，遇到报错结合提示说明怎么处理。",
     "产品介绍": "从使用场景过渡到可见特征和操作结果，不虚构参数、功效或价格。",
     "科普解说": "以观察到的问题引出变化和结果，通俗准确，不推断未被证实的因果。",
+    "自然口播": "像给朋友讲一件事，开头用具体问题或结果引起兴趣，后面顺着事情的发展聊下去。可以偶尔自问自答，避免句句都在提问或喊你看。",
     "短视频口播": "开头直入重点，语气轻快，动作之间自然承接，不使用夸张标题或空洞感叹。",
     "第一人称讲述": "使用自然的第一人称，按亲历视角讲述可见过程，不编造经历、感受或对白。",
     "自定义提示词": "",
 }
-DENSITY = {"精简": (0.68, "只讲关键变化，主动留白。"),
-           "自然": (0.88, "自然连读，在段落间适当留白。"),
+DENSITY = {"精简": (0.52, "只讲关键变化和结果，留出较长的安静段落。"),
+           "自然": (0.76, "按话题连贯口播，在演示、等待和段落转换时留白。"),
            "详细": (1.0, "在时长内保留操作细节和重要文字，不为填满时长添加内容。")}
 
 
@@ -119,7 +120,22 @@ def clean(text):
     return "。".join(sentences) + ("。" if text.endswith("。") and sentences else "")
 
 
-def adapt(lines, rate, limit_for):
+def speech_speed(rate):
+    return 3.5 * max(.5, min(1., 1 + int(rate.rstrip("%")) / 100))
+
+
+def reading_window(cue, rate, density):
+    """Keep an anchor at the observed event but release excess time after speech."""
+    if density == "详细":
+        return cue
+    needed = max(2.4, len(cue.text) / speech_speed(rate) + .45)
+    end = math.ceil((cue.start + needed) * 1000) / 1000
+    if cue.end - end >= .7:
+        return replace(cue, end=end)
+    return cue
+
+
+def adapt(lines, rate, limit_for, density="自然"):
     """Respect source gaps. Only join adjacent fragments with continuity evidence."""
     result = []
     for c in lines:
@@ -142,7 +158,7 @@ def adapt(lines, rate, limit_for):
 
     def split(c):
         duration = c.end-c.start
-        if duration > 7 and len(c.text)>=8:
+        if (len(c.text) > 36 or (duration > 9 and re.search(r"[。！？].{3}", c.text))) and len(c.text)>=8:
             cuts = [m.end() for m in re.finditer(r"[，。！？、：]", c.text)
                     if 3 <= m.end() <= len(c.text)-3]
             for pos in sorted(cuts, key=lambda n: abs(n-len(c.text)/2)):
@@ -154,4 +170,4 @@ def adapt(lines, rate, limit_for):
                     continue
                 return split(replace(c,end=mid,text=left))+split(replace(c,start=mid,text=right))
         return [c]
-    return [part for cue in result for part in split(cue)]
+    return [reading_window(part, rate, density) for cue in result for part in split(cue)]

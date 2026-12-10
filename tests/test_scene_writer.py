@@ -66,7 +66,7 @@ class WriterTests(unittest.TestCase):
     def test_timing_and_text(self):
         raw=[app.Cue(0,2,"**抬头**"),app.Cue(2,5,"随后转身。"),
              app.Cue(6,16,"穿过草地；穿过草地；远处出现了一条河。")]
-        lines=sw.adapt(raw,"+0%",app.caption_limits)
+        lines=sw.adapt(raw,"+0%",app.caption_limits,"详细")
         self.assertEqual(lines[0],app.Cue(0,5,"抬头，随后转身。"))
         self.assertEqual(len(lines),3)
         self.assertEqual(lines[1].end,lines[2].start)
@@ -85,3 +85,49 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(lines[1].end,3)
         self.assertEqual(timing["fast"],[2])
         self.assertLess(app.media_duration(ff,paths[1]),1.15)
+
+    def test_sparse_narration_never_weakens_visual_validation(self):
+        cues=[app.Cue(i*4,i*4+4,t) for i,t in enumerate(["打开窗口","填入片名","等待","搜索完成"])]
+        answer=json.dumps(dict(items=[dict(index=0,end_index=1,text="想换部剧？改一下这里的片名就行。"),
+                                      dict(index=3,text="结果出来了。")]))
+        with self.assertRaisesRegex(RuntimeError,"遗漏"):
+            app.caption_spans(answer,0,4)
+        for end in (1,4):
+            invalid=json.dumps(dict(items=[dict(index=0,end_index=1,text="甲"),dict(index=end,text="乙")]))
+            with self.assertRaises(RuntimeError):
+                app.caption_spans(invalid,0,4,sparse=True)
+        self.status.preferences=sw.options({"style":"自然口播"})
+        with patch.object(app,"api_chat_completion",return_value=answer) as send:
+            result=app.narrate_events(cues,self.cfg,"+0%",self.status,force=True)
+        self.assertEqual(send.call_count,1)
+        self.assertEqual([(c.start,c.end) for c in result],[(0,8),(12,16)])
+        self.assertFalse(self.control.warnings)
+        self.assertIn("不必覆盖",send.call_args.args[1][0]["content"])
+        for rate in ["-50%","+0%","+30%"]:
+            timed=sw.adapt(result,rate,app.caption_limits)
+            self.assertEqual([c.text for c in timed],[c.text for c in result])
+            self.assertEqual(timed[1].start,12)
+            self.assertLessEqual(timed[0].end,8)
+            self.assertGreaterEqual(app.caption_limits([0,timed[0].end],rate)[0],
+                                    min(len(result[0].text),app.caption_limits([0,8],rate)[0]))
+
+    def test_dense_draft_gets_one_rewrite_and_can_keep_silence(self):
+        cues=[app.Cue(i*3,i*3+3,"动作"+str(i)) for i in range(6)]
+        dense=json.dumps(dict(items=[dict(index=i,text=c.text) for i,c in enumerate(cues)]))
+        sparse=json.dumps(dict(items=[dict(index=1,end_index=3,text="这几步，录一次就够了。")]))
+        with patch.object(app,"api_chat_completion",side_effect=[dense,sparse]) as send:
+            self.assertEqual(app.narrate_events(cues,self.cfg,"+0%",self.status),[app.Cue(3,12,"这几步，录一次就够了。")])
+            self.assertEqual(send.call_count,2)
+            self.assertIn("合写",send.call_args.args[1][-1]["content"])
+        with patch.object(app,"api_chat_completion",return_value='{"items":[],"silence":true}'):
+            self.assertEqual(app.narrate_events(cues,self.cfg,"+0%",self.status),[])
+        self.assertFalse(self.control.warnings)
+
+    def test_reading_window_and_rate(self):
+        cue=app.Cue(3,22,"每次换片名，只用改这里。")
+        plain=sw.reading_window(cue,"+0%","自然")
+        slow=sw.reading_window(cue,"-40%","自然")
+        self.assertLess(plain.end,slow.end)
+        self.assertLess(slow.end,cue.end)
+        self.assertEqual(plain.start,cue.start)
+        self.assertEqual(sw.reading_window(cue,"+0%","详细"),cue)

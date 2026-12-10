@@ -86,7 +86,7 @@ class Status:
 
 def checkpoint_path(video, config, rate, duration, preferences=None):
     stat = video.stat()
-    identity = [3, options(preferences), str(video.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino,
+    identity = [4, options(preferences), str(video.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino,
                 duration, config.provider, config.model, config.base_url, rate]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     return core.tts_cache_root().parent / "caption_resume" / (key + ".json")
@@ -180,8 +180,8 @@ def analyze_video(video, config, progress, rate, report, control, preferences=No
     result = core.narrate_events(observations, config, rate, status, force=True,
                                  resume=(cursor, edited), save=save_review)
     status.label = "3/3 时间轴适配"
-    status("检查断句、重复描述和朗读时长")
-    result = adapt(result, rate, core.caption_limits)
+    status("校准口播时长，保留画面留白")
+    result = adapt(result, rate, core.caption_limits, status.preferences["density"])
     if not result:
         path.unlink(missing_ok=True)
         raise ValueError("没有可用的旁白内容，请尝试其他模型或分析方式。")
